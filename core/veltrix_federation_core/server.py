@@ -657,18 +657,29 @@ def create_server(cfg: dict[str, Any] | None = None) -> ThreadingHTTPServer:
         cleanup_hooks.append(edge_srv.shutdown)
         cleanup_hooks.append(edge_srv.server_close)
 
-    if cleanup_hooks:
-        orig_close = httpd.server_close
+    # These stores belong to this server. Release them after the optional
+    # mail workers and edge listener, including when both are disabled.
+    cleanup_hooks.extend([
+        pulse_api.engine.close,
+        pulse_api.engine.store.close,
+        treaty_api.engine.store.close,
+        sovereign_api.engine.store.close,
+    ])
+    orig_close = httpd.server_close
 
-        def _close_all() -> None:
-            for fn in cleanup_hooks:
+    def _close_all() -> None:
+        pending = cleanup_hooks[:]
+        cleanup_hooks.clear()
+        try:
+            for fn in pending:
                 try:
                     fn()
                 except Exception:
-                    pass
+                    log.exception("Federation shutdown hook failed")
+        finally:
             orig_close()
 
-        httpd.server_close = _close_all  # type: ignore[method-assign]
+    httpd.server_close = _close_all  # type: ignore[method-assign]
     tls_cert = server_cfg.get("tls_cert") or os.environ.get("VF_TLS_CERT")
     tls_key = server_cfg.get("tls_key") or os.environ.get("VF_TLS_KEY")
     tls_client_ca = server_cfg.get("tls_client_ca") or os.environ.get("VF_TLS_CLIENT_CA")

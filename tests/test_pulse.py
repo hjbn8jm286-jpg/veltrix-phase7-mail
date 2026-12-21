@@ -109,6 +109,7 @@ class TestPulseEngineOffline(unittest.TestCase):
 
     def tearDown(self):
         self.engine.close()
+        self.store.close()
         self.tmp.cleanup()
 
     def test_publish_without_broker_fails_503(self):
@@ -254,6 +255,7 @@ class TestPulseBrokerLive(unittest.TestCase):
 
     def tearDown(self):
         self.engine.close()
+        self.store.close()
         self.tmp.cleanup()
 
     def test_reliable_publish_js(self):

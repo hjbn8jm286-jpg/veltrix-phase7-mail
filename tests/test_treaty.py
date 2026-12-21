@@ -67,6 +67,7 @@ class _TreatyFixture(unittest.TestCase):
     def tearDown(self):
         for h in (self.ha, self.hb, self.hc):
             h.shutdown()
+            h.server_close()
         for e in (self.a, self.b, self.c):
             e.store.close()
         self.tmp.cleanup()

@@ -32,7 +32,11 @@ class PulseBroker:
 
     def _run_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            # The thread owns the selector and must close it after the loop stops.
+            self._loop.close()
 
     def start(self) -> None:
         if self._thread.is_alive():
