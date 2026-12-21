@@ -59,5 +59,6 @@ def import_encrypted_dir(src_file: str | Path, dest_dir: str | Path, passphrase:
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=BytesIO(pt), mode="r:gz") as tar:
-        tar.extractall(dest_dir)
+        # Keep restores consistent across Python versions with extraction filters.
+        tar.extractall(dest_dir, filter="data")
     return {"ok": True, "dest": str(dest_dir)}
