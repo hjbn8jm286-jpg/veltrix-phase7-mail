@@ -100,8 +100,11 @@ class RelayConfig:
         if not host:
             return None
         port = int(data.get("port") or os.environ.get("VF_MAIL_RELAY_PORT") or 587)
-        username = str(data.get("username") or os.environ.get("VF_MAIL_RELAY_USERNAME") or "").strip()
-        password = str(data.get("password") or os.environ.get("VF_MAIL_RELAY_PASSWORD") or "")
+        username = str(
+            os.environ.get("VF_MAIL_RELAY_USERNAME") or data.get("username") or ""
+        ).strip()
+        # Relay passwords are never read from config JSON. Only env or a secret file.
+        password = str(os.environ.get("VF_MAIL_RELAY_PASSWORD") or "")
         pw_file = str(data.get("password_file") or os.environ.get("VF_MAIL_RELAY_PASSWORD_FILE") or "").strip()
         if not password and pw_file:
             password = _read_secret_file(pw_file)

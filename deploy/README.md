@@ -44,6 +44,7 @@ Confirm:
 2. Generate a strong operator token (`openssl rand -hex 32`) and set `VF_OPERATOR_TOKEN`.
 3. Store the relay password in `/etc/cartaiv/secrets/relay.password` (mode `0600`).
 4. Point `VF_MAIL_TLS_CERT` / `VF_MAIL_TLS_KEY` at the Let's Encrypt fullchain and privkey.
+   Leave `VF_TLS_CERT` unset so `GET /v1/mail/health` stays HTTP on `127.0.0.1:8787`.
 5. Never commit `.env`, PEM files, or relay passwords.
 
 Production startup fails closed when:

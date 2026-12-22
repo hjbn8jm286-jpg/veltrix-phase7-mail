@@ -100,6 +100,19 @@ def derive_pair_label(pair_id: str) -> str:
     return normalize_pair_label(cleaned)
 
 
+def validate_hpke_public_key(hpke_pk: Any) -> str:
+    raw_b64 = str(hpke_pk or "").strip()
+    if not raw_b64:
+        raise ValidationError("each pair peer requires an HPKE public key")
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+    except Exception as exc:
+        raise ValidationError("HPKE public key must be valid base64") from exc
+    if len(raw) != 32:
+        raise ValidationError("HPKE public key must be a 32-byte X25519 key")
+    return raw_b64
+
+
 def validate_hpke_envelope(envelope: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(envelope, dict):
         raise SecurityError(

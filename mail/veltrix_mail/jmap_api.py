@@ -382,6 +382,7 @@ class JmapDispatcher:
             "attachments": m.get("attachments") or [],
             "bodyValues": {"text": {"value": m["text_body"]}},
             "textBody": [{"partId": "text", "type": "text/plain"}],
+            "security_level": m["security_level"],
             "veltrixSecurityLevel": m["security_level"],
             "veltrixTransport": m["transport_protocol"],
             "veltrixAuthResults": m.get("auth_results") or {},

@@ -239,6 +239,14 @@ class ImapSession:
                 return
             user = self._sub_lit(str(args[0]), literals).decode("utf-8", errors="replace")
             pw = self._sub_lit(str(args[1]), literals).decode("utf-8", errors="replace")
+            try:
+                self.engine.check_rate_limit(
+                    f"imap_auth_user:{user.strip().lower()}",
+                    limit=max(8, self.engine.user_rate_limit_per_min // 3),
+                )
+            except RateLimitError:
+                await self.send_line(f"{tag} NO [UNAVAILABLE] Too many authentication attempts")
+                return
             self.account = self.engine.authenticate_account(user, pw)
             await self.send_line(f"{tag} OK [CAPABILITY {self._caps()}] LOGIN completed")
             return
@@ -265,6 +273,14 @@ class ImapSession:
                 return
             user = parts[1].decode("utf-8", errors="replace")
             pw = parts[2].decode("utf-8", errors="replace")
+            try:
+                self.engine.check_rate_limit(
+                    f"imap_auth_user:{user.strip().lower()}",
+                    limit=max(8, self.engine.user_rate_limit_per_min // 3),
+                )
+            except RateLimitError:
+                await self.send_line(f"{tag} NO [UNAVAILABLE] Too many authentication attempts")
+                return
             self.account = self.engine.authenticate_account(user, pw)
             await self.send_line(f"{tag} OK AUTHENTICATE completed")
             return

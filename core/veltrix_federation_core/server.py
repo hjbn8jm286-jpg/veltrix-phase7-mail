@@ -224,6 +224,13 @@ def _build_genesis(cfg: dict[str, Any]):
         prin = auth.authenticate(headers.get("Authorization") or headers.get("authorization"))
         return prin.principal_id
 
+    def _authorize_mail_service(headers: dict[str, str]) -> bool:
+        try:
+            prin = auth.authenticate(headers.get("Authorization") or headers.get("authorization"))
+        except Exception:
+            return False
+        return bool(prin.is_operator)
+
     def _resolve_vault_actor(headers: dict[str, str]) -> str | None:
         hdr = headers.get("Authorization") or headers.get("authorization")
         if not hdr:
@@ -299,7 +306,11 @@ def _build_genesis(cfg: dict[str, Any]):
             max_connections_per_ip=int(mcfg.get("max_connections_per_ip") or 20),
             max_accepts_per_min_per_ip=int(mcfg.get("max_accepts_per_min_per_ip") or 60),
         )
-        mail_api = MailAPI(mail_engine, resolve_actor=_resolve_pulse_actor)
+        mail_api = MailAPI(
+            mail_engine,
+            resolve_actor=_resolve_pulse_actor,
+            service_authorizer=_authorize_mail_service,
+        )
 
         def _on_treaty_mail_ingress(env: dict[str, Any]) -> None:
             meta = env.get("encryption_metadata") or {}
@@ -724,6 +735,9 @@ def create_server(cfg: dict[str, Any] | None = None) -> ThreadingHTTPServer:
                 try:
                     if mail_engine.external_certs is not None:
                         mail_engine.external_certs.reload()
+                    https_certs = getattr(httpd, "https_certs", None)
+                    if https_certs is not None and https_certs is not mail_engine.external_certs:
+                        https_certs.reload()
                 except Exception:
                     log.exception("TLS certificate reload failed")
 
@@ -766,22 +780,51 @@ def create_server(cfg: dict[str, Any] | None = None) -> ThreadingHTTPServer:
             orig_close()
 
     httpd.server_close = _close_all  # type: ignore[method-assign]
+    httpd.https_certs = None  # type: ignore[attr-defined]
+    httpd.tls_context = None  # type: ignore[attr-defined]
     tls_cert = server_cfg.get("tls_cert") or os.environ.get("VF_TLS_CERT")
     tls_key = server_cfg.get("tls_key") or os.environ.get("VF_TLS_KEY")
     tls_client_ca = server_cfg.get("tls_client_ca") or os.environ.get("VF_TLS_CLIENT_CA")
     scheme = "http"
     if tls_cert and tls_key:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        from veltrix_mail.tls_certs import ExternalCertificateStore
+
+        mail_store = getattr(mail_engine, "external_certs", None) if mail_engine is not None else None
+        same_mail_pem = (
+            mail_store is not None
+            and mail_store.available
+            and Path(str(mail_store.cert_path)).resolve() == Path(str(tls_cert)).resolve()
+            and Path(str(mail_store.key_path)).resolve() == Path(str(tls_key)).resolve()
+        )
+        https_store = mail_store if same_mail_pem else ExternalCertificateStore(
+            tls_cert, tls_key, production=production
+        )
+        ctx = https_store.context
         if getattr(ssl, "HAS_TLSv1_3", False):
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         else:
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
         if tls_client_ca:
             ctx.load_verify_locations(cafile=str(tls_client_ca))
             ctx.verify_mode = ssl.CERT_REQUIRED
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.https_certs = https_store  # type: ignore[attr-defined]
+        httpd.tls_context = ctx  # type: ignore[attr-defined]
         scheme = "https"
+        if not hasattr(httpd, "reload_tls"):
+            def _reload_https(_signum=None, _frame=None) -> None:
+                try:
+                    if mail_engine is not None and mail_engine.external_certs is not None:
+                        mail_engine.external_certs.reload()
+                    store = getattr(httpd, "https_certs", None)
+                    if store is not None and (
+                        mail_engine is None or store is not mail_engine.external_certs
+                    ):
+                        store.reload()
+                except Exception:
+                    log.exception("TLS certificate reload failed")
+
+            httpd.reload_tls = _reload_https  # type: ignore[attr-defined]
     log.info(
         "federation core listening",
         extra={

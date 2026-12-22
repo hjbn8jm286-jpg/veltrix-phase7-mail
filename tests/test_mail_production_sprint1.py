@@ -1,6 +1,7 @@
 """Sprint 1 production mail: public MX, relay, TLS PEMs, port split, hardening."""
 from __future__ import annotations
 
+import imaplib
 import json
 import os
 import smtplib
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -33,6 +35,8 @@ from veltrix_mail.dns_hybrid import HybridDnsResolver  # noqa: E402
 from veltrix_mail.dns_public import PublicDnsResolver  # noqa: E402
 from veltrix_mail.engine import MailEngine  # noqa: E402
 from veltrix_mail.errors import RateLimitError, SecurityError  # noqa: E402
+from veltrix_mail.imap_server import ManagedImapServer  # noqa: E402
+from veltrix_mail.mime_codec import build_rfc5322  # noqa: E402
 from veltrix_mail.outbound_relay import RelayConfig, SmtpPermanentError, SmtpTemporaryError  # noqa: E402
 from veltrix_mail.production import ProductionConfigError, validate_production_startup  # noqa: E402
 from veltrix_mail.smtp_server import ManagedSmtpServer  # noqa: E402
@@ -521,6 +525,93 @@ class TestExternalTlsAndProduction(unittest.TestCase):
             with self.assertRaises(Exception):
                 create_server(cfg_ok)
 
+    def test_relay_password_not_read_from_config_mapping(self) -> None:
+        os.environ.pop("VF_MAIL_RELAY_PASSWORD", None)
+        cfg = RelayConfig.from_mapping(
+            {
+                "host": "smtp.relay.example",
+                "username": "relay-user",
+                "password": "must-not-be-used",
+            }
+        )
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.password, "")
+
+        with tempfile.TemporaryDirectory() as td:
+            secret = Path(td) / "relay.password"
+            secret.write_text("file-secret\n", encoding="utf-8")
+            cfg_file = RelayConfig.from_mapping(
+                {
+                    "host": "smtp.relay.example",
+                    "password": "must-not-be-used",
+                    "password_file": str(secret),
+                }
+            )
+            self.assertEqual(cfg_file.password, "file-secret")
+
+    def test_production_rejects_relay_password_in_config(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cert = base / "fullchain.pem"
+            key = base / "privkey.pem"
+            _write_self_signed(cert, key)
+            cfg = {
+                "project": {"env": "production"},
+                "server": {"host": "127.0.0.1", "port": 8787},
+                "security": {"tokens": {"a" * 32: {"principal_id": "op"}}},
+                "mail": {
+                    "production": True,
+                    "dns_mode": "public",
+                    "tls_cert": str(cert),
+                    "tls_key": str(key),
+                    "relay": {"host": "smtp.relay.example", "password": "inline-secret"},
+                },
+            }
+            with self.assertRaises(ProductionConfigError):
+                validate_production_startup(cfg)
+
+    def test_https_loads_external_pems_and_reloads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cert = base / "fullchain.pem"
+            key = base / "privkey.pem"
+            _write_self_signed(cert, key)
+            cfg = json.loads(json.dumps(load_config(ROOT / "config" / "default.json")))
+            port = _free_port()
+            cfg["server"]["port"] = port
+            cfg["server"]["tls_cert"] = str(cert)
+            cfg["server"]["tls_key"] = str(key)
+            cfg["genesis"]["data_dir"] = str(base / "data")
+            cfg["pulse"]["connect_broker"] = False
+            cfg["mail"] = {"enable_servers": False, "dns_mode": "local"}
+            httpd = create_server(cfg)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(cert))
+                ctx.check_hostname = False
+                with urllib.request.urlopen(
+                    f"https://127.0.0.1:{port}/v1/mail/health", context=ctx, timeout=5
+                ) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                time.sleep(0.05)
+                _write_self_signed(cert, key, cn="mail.cartaiv.com")
+                os.utime(cert, None)
+                os.utime(key, None)
+                self.assertTrue(callable(getattr(httpd, "reload_tls", None)))
+                httpd.reload_tls()
+                ctx2 = ssl.create_default_context(cafile=str(cert))
+                ctx2.check_hostname = False
+                with urllib.request.urlopen(
+                    f"https://127.0.0.1:{port}/v1/mail/health", context=ctx2, timeout=5
+                ) as resp:
+                    body2 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body2["ok"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
 
 class TestPortSplitAndHardening(unittest.TestCase):
     def setUp(self) -> None:
@@ -663,6 +754,129 @@ class TestPortSplitAndHardening(unittest.TestCase):
         self.assertFalse(limiter.acquire("203.0.113.77"))
         limiter.release("203.0.113.77")
         limiter.release("203.0.113.77")
+
+    def test_dmarc_reject_and_dangerous_attachment(self) -> None:
+        self.engine.store.execute(
+            "UPDATE mail_domains SET dmarc_policy=? WHERE domain_name=?",
+            ("reject", "cartaiv.test"),
+        )
+        self.engine.dns.upsert_record(
+            "_dmarc.external.test",
+            "TXT",
+            "v=DMARC1; p=reject; adkim=r; aspf=r",
+            priority=10,
+        )
+        spoof_raw, _, _ = build_rfc5322(
+            from_addr="ceo@external.test",
+            to_addrs=["alice@cartaiv.test"],
+            subject="Wire now",
+            text_body="spoofed without DKIM",
+        )
+        with self.assertRaises(SecurityError) as raised:
+            self.engine.receive_smtp_message(
+                mail_from="ceo@external.test",
+                rcpt_tos=["alice@cartaiv.test"],
+                raw_bytes=spoof_raw,
+                peer_ip="203.0.113.99",
+                helo_host="evil.example",
+                tls_active=False,
+            )
+        self.assertEqual(raised.exception.detail.get("code"), "550 5.7.1")
+
+        with self.assertRaises(SecurityError):
+            build_rfc5322(
+                from_addr="bob@external.test",
+                to_addrs=["alice@cartaiv.test"],
+                subject="Invoice",
+                text_body="see attached",
+                attachments=[
+                    {
+                        "filename": "invoice.exe",
+                        "content_type": "application/octet-stream",
+                        "content": b"MZ fake",
+                    }
+                ],
+            )
+
+        exe_raw = (
+            b"From: bob@external.test\r\n"
+            b"To: alice@cartaiv.test\r\n"
+            b"Subject: Invoice\r\n"
+            b"MIME-Version: 1.0\r\n"
+            b"Content-Type: multipart/mixed; boundary=b1\r\n"
+            b"\r\n"
+            b"--b1\r\n"
+            b"Content-Type: text/plain\r\n\r\n"
+            b"see attached\r\n"
+            b"--b1\r\n"
+            b"Content-Type: application/octet-stream\r\n"
+            b"Content-Disposition: attachment; filename=\"payload.exe\"\r\n"
+            b"\r\n"
+            b"MZ fake\r\n"
+            b"--b1--\r\n"
+        )
+        with self.assertRaises(SecurityError):
+            self.engine.receive_smtp_message(
+                mail_from="bob@external.test",
+                rcpt_tos=["alice@cartaiv.test"],
+                raw_bytes=exe_raw,
+                peer_ip="198.51.100.20",
+                helo_host="mx.external.test",
+                tls_active=True,
+            )
+
+
+class TestImapsExternalTls(unittest.TestCase):
+    def test_imaps_implicit_tls_login_with_external_pem(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            cert = base / "fullchain.pem"
+            key = base / "privkey.pem"
+            _write_self_signed(cert, key)
+            store = MailStore(base / "mail.sqlite3")
+            engine = MailEngine(
+                store,
+                secure_dir=base / "secure",
+                hostname="mail.cartaiv.test",
+                dns_mode="local",
+                tls_cert_path=cert,
+                tls_key_path=key,
+            )
+            engine.create_domain(domain_name="cartaiv.test", dmarc_policy="none")
+            engine.create_account(email_address="alice@cartaiv.test", password="alice-secret-pw!")
+            imap = ManagedImapServer(
+                engine,
+                host="127.0.0.1",
+                port=0,
+                implicit_tls=True,
+                require_tls_for_auth=True,
+                default_domain="mail.cartaiv.test",
+            )
+            imap.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(cert))
+                ctx.check_hostname = False
+                client = imaplib.IMAP4_SSL("127.0.0.1", imap.port, ssl_context=ctx)
+                typ, _ = client.login("alice@cartaiv.test", "alice-secret-pw!")
+                self.assertEqual(typ, "OK")
+                typ, _ = client.select("INBOX")
+                self.assertEqual(typ, "OK")
+                client.logout()
+
+                time.sleep(0.05)
+                _write_self_signed(cert, key, cn="mail.cartaiv.com")
+                os.utime(cert, None)
+                os.utime(key, None)
+                self.assertTrue(engine.reload_tls())
+                ctx2 = ssl.create_default_context(cafile=str(cert))
+                ctx2.check_hostname = False
+                client2 = imaplib.IMAP4_SSL("127.0.0.1", imap.port, ssl_context=ctx2)
+                typ, _ = client2.login("alice@cartaiv.test", "alice-secret-pw!")
+                self.assertEqual(typ, "OK")
+                client2.logout()
+            finally:
+                imap.stop()
+                engine.stop_worker()
 
 
 if __name__ == "__main__":

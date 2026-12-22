@@ -13,15 +13,28 @@ from .errors import Forbidden, MailError, NotFound, Unauthorized, ValidationErro
 from .jmap_api import JmapDispatcher
 
 
+def _as_mail_unauthorized(exc: BaseException) -> Unauthorized | None:
+    """Map Genesis/auth Unauthorized failures onto the mail HTTP 401 error."""
+    if isinstance(exc, Unauthorized):
+        return exc
+    status = getattr(exc, "http_status", None)
+    if status == 401 or exc.__class__.__name__ == "Unauthorized":
+        message = getattr(exc, "message", None) or str(exc) or "authentication required"
+        return Unauthorized(str(message))
+    return None
+
+
 class MailAPI:
     def __init__(
         self,
         engine: MailEngine,
         *,
         resolve_actor: Callable[[dict[str, str]], str] | None = None,
+        service_authorizer: Callable[[dict[str, str]], bool] | None = None,
     ):
         self.engine = engine
         self.resolve_actor = resolve_actor
+        self.service_authorizer = service_authorizer
         self.jmap = JmapDispatcher(engine)
 
     def _authenticate_http(self, headers: dict[str, str], qs: dict[str, str]) -> tuple[str, dict[str, Any] | None]:
@@ -42,7 +55,13 @@ class MailAPI:
             return acc["email_address"], acc
 
         if self.resolve_actor is not None:
-            actor = self.resolve_actor(headers)
+            try:
+                actor = self.resolve_actor(headers)
+            except Exception as exc:
+                mapped = _as_mail_unauthorized(exc)
+                if mapped is not None:
+                    raise mapped from exc
+                raise
             if self.engine._is_identity_revoked(actor):
                 raise Forbidden("identity revoked")
             # If actor is an Identity ID bound to a mail account, attach that account
@@ -163,7 +182,7 @@ class MailAPI:
                 return 200, {"ok": True, "domains": self.engine.list_domains(tenant_id=tid)}, "application/json"
 
             if m == "POST" and path == "/v1/mail/domains/pair":
-                self._require_service_actor(bound_acc)
+                self._require_service_actor(bound_acc, headers)
                 peers = data.get("peers") or data.get("accounts") or []
                 if not peers and data.get("peer_a") and data.get("peer_b"):
                     peers = [data.get("peer_a"), data.get("peer_b")]
@@ -177,7 +196,7 @@ class MailAPI:
                 return 200, res, "application/json"
 
             if m == "GET" and path == "/v1/mail/domains/pair":
-                self._require_service_actor(bound_acc)
+                self._require_service_actor(bound_acc, headers)
                 key = qs.get("pair_id") or qs.get("pair_domain") or ""
                 if not key:
                     raise ValidationError("pair_id or pair_domain query parameter required")
@@ -185,7 +204,7 @@ class MailAPI:
 
             pair_m = re.fullmatch(r"/v1/mail/domains/pair/([^/]+)", path)
             if pair_m:
-                self._require_service_actor(bound_acc)
+                self._require_service_actor(bound_acc, headers)
                 pair_key = pair_m.group(1)
                 if m == "GET":
                     return 200, {"ok": True, "pair": self.engine.get_pair(pair_key)}, "application/json"
@@ -361,10 +380,15 @@ class MailAPI:
         except MailError as exc:
             return exc.http_status, exc.to_dict(), "application/json"
         except Exception as exc:
+            mapped = _as_mail_unauthorized(exc)
+            if mapped is not None:
+                return mapped.http_status, mapped.to_dict(), "application/json"
             return 500, {"ok": False, "error": "internal", "message": str(exc)}, "application/json"
 
-    def _require_service_actor(self, bound_acc: dict[str, Any] | None) -> None:
+    def _require_service_actor(self, bound_acc: dict[str, Any] | None, headers: dict[str, str]) -> None:
         if bound_acc is not None:
+            raise Forbidden("pair provisioning requires a service/operator token")
+        if self.service_authorizer is not None and not self.service_authorizer(headers):
             raise Forbidden("pair provisioning requires a service/operator token")
 
     def _authorize_account(self, account_id_or_email: str, bound_acc: dict[str, Any] | None) -> dict[str, Any]:

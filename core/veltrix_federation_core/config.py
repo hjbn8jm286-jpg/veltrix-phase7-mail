@@ -131,6 +131,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         relay["password_file"] = os.environ["VF_MAIL_RELAY_PASSWORD_FILE"]
     # Password itself is read at engine start from env/file and never stored back into config dumps
     # unless already present in the process environment.
+    # HTTP TLS is opt-in. Mail listeners use VF_MAIL_TLS_* so the localhost
+    # health port is not forced onto HTTPS by the SMTP/IMAPS certificate paths.
     if os.environ.get("VF_TLS_CERT") and not server.get("tls_cert"):
         server["tls_cert"] = os.environ["VF_TLS_CERT"]
     if os.environ.get("VF_TLS_KEY") and not server.get("tls_key"):

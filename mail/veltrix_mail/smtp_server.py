@@ -174,6 +174,11 @@ class VeltrixSmtpAuthenticator:
         peer_ip = session.peer[0] if session.peer else "127.0.0.1"
         try:
             self.engine.check_rate_limit(f"smtp_auth_ip:{peer_ip}", limit=max(10, self.engine.ip_rate_limit_per_min // 4))
+            if username:
+                self.engine.check_rate_limit(
+                    f"smtp_auth_user:{username.lower()}",
+                    limit=max(8, self.engine.user_rate_limit_per_min // 3),
+                )
         except RateLimitError:
             return AuthResult(success=False, handled=False)
         try:
