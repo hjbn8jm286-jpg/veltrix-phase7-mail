@@ -64,6 +64,29 @@ def assert_no_crlf(value: str, field: str = "header") -> str:
     return value
 
 
+def assert_safe_rfc5322_headers(raw_bytes: bytes) -> None:
+    """Reject NUL, bare CR/LF, and oversized header blocks before MIME parsing."""
+    if b"\x00" in raw_bytes:
+        raise SecurityError("NUL byte detected in message")
+    header_blob = raw_bytes.split(b"\r\n\r\n", 1)[0]
+    if len(header_blob) > 256 * 1024:
+        raise SecurityError("message header block exceeds 256 KiB")
+    stripped = header_blob.replace(b"\r\n", b"")
+    if b"\n" in stripped or b"\r" in stripped:
+        raise SecurityError("bare CR/LF detected in message headers")
+    # Folded continuation lines must start with WSP; a new header after a lone fold is injection.
+    for line in header_blob.split(b"\r\n"):
+        if not line:
+            continue
+        if line[:1] in (b" ", b"\t"):
+            continue
+        if b":" not in line:
+            raise SecurityError("malformed header line rejected")
+        name = line.split(b":", 1)[0]
+        if not name or b" " in name or b"\t" in name:
+            raise SecurityError("invalid header name rejected")
+
+
 def normalize_domain(domain: str) -> str:
     d = assert_no_crlf(str(domain or "").strip().lower().rstrip("."), "domain")
     if not d or len(d) > 253 or not DOMAIN_RE.fullmatch(d):

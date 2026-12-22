@@ -95,7 +95,73 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     genesis = data.setdefault("genesis", {})
     if os.environ.get("VF_DATA_DIR"):
         genesis["data_dir"] = os.environ["VF_DATA_DIR"]
+
+    mail = data.setdefault("mail", {})
+    if os.environ.get("VF_MAIL_HOSTNAME"):
+        mail["hostname"] = os.environ["VF_MAIL_HOSTNAME"]
+    if os.environ.get("VF_MAIL_DNS_MODE"):
+        mail["dns_mode"] = os.environ["VF_MAIL_DNS_MODE"]
+    if os.environ.get("VF_MAIL_BIND_HOST"):
+        mail["bind_host"] = os.environ["VF_MAIL_BIND_HOST"]
+    if os.environ.get("VF_MAIL_TLS_CERT"):
+        mail["tls_cert"] = os.environ["VF_MAIL_TLS_CERT"]
+    if os.environ.get("VF_MAIL_TLS_KEY"):
+        mail["tls_key"] = os.environ["VF_MAIL_TLS_KEY"]
+    if os.environ.get("VF_MAIL_PRODUCTION", "").lower() in ("1", "true", "yes"):
+        mail["production"] = True
+    if os.environ.get("VF_MAIL_ENABLE_SERVERS", "").lower() in ("1", "true", "yes"):
+        mail["enable_servers"] = True
+    if os.environ.get("VF_MAIL_SMTP_INBOUND_PORT"):
+        mail["smtp_inbound_port"] = int(os.environ["VF_MAIL_SMTP_INBOUND_PORT"])
+    if os.environ.get("VF_MAIL_SMTP_SUBMISSION_PORT"):
+        mail["smtp_submission_port"] = int(os.environ["VF_MAIL_SMTP_SUBMISSION_PORT"])
+    if os.environ.get("VF_MAIL_IMAP_PORT"):
+        mail["imap_port"] = int(os.environ["VF_MAIL_IMAP_PORT"])
+        mail["imap_implicit_tls"] = True
+    relay = mail.setdefault("relay", {})
+    if os.environ.get("VF_MAIL_RELAY_HOST"):
+        relay["host"] = os.environ["VF_MAIL_RELAY_HOST"]
+    if os.environ.get("VF_MAIL_RELAY_PORT"):
+        relay["port"] = int(os.environ["VF_MAIL_RELAY_PORT"])
+    if os.environ.get("VF_MAIL_RELAY_USERNAME"):
+        relay["username"] = os.environ["VF_MAIL_RELAY_USERNAME"]
+    if os.environ.get("VF_MAIL_RELAY_TLS_MODE"):
+        relay["tls_mode"] = os.environ["VF_MAIL_RELAY_TLS_MODE"]
+    if os.environ.get("VF_MAIL_RELAY_PASSWORD_FILE"):
+        relay["password_file"] = os.environ["VF_MAIL_RELAY_PASSWORD_FILE"]
+    # Password itself is read at engine start from env/file and never stored back into config dumps
+    # unless already present in the process environment.
+    if os.environ.get("VF_TLS_CERT") and not server.get("tls_cert"):
+        server["tls_cert"] = os.environ["VF_TLS_CERT"]
+    if os.environ.get("VF_TLS_KEY") and not server.get("tls_key"):
+        server["tls_key"] = os.environ["VF_TLS_KEY"]
+    if os.environ.get("VF_OPERATOR_TOKEN"):
+        tokens = data.setdefault("security", {}).setdefault("tokens", {})
+        # Production operator token replaces development defaults when provided.
+        if is_production_env():
+            data["security"]["tokens"] = {
+                os.environ["VF_OPERATOR_TOKEN"]: {
+                    "principal_id": "prin-operator-prod",
+                    "display_name": "Production Operator",
+                    "roles": ["federation.operator"],
+                }
+            }
+        elif os.environ["VF_OPERATOR_TOKEN"] not in tokens:
+            tokens[os.environ["VF_OPERATOR_TOKEN"]] = {
+                "principal_id": "prin-operator-env",
+                "display_name": "Env Operator",
+                "roles": ["federation.operator"],
+            }
     return data
+
+
+def is_production_env() -> bool:
+    env = str(os.environ.get("VF_ENV") or "").strip().lower()
+    return env in ("production", "prod") or str(os.environ.get("VF_MAIL_PRODUCTION") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
 
 def config_digest(data: dict[str, Any]) -> str:

@@ -59,5 +59,12 @@
     "connect_broker": true,
     "broker_url": "nats://127.0.0.1:4222",
     "note": "Local NATS JetStream only. No public bind."
+  },
+  "mail": {
+    "production": false,
+    "dns_mode": "local",
+    "hostname": "mail.veltrix.test",
+    "enable_servers": false,
+    "note": "Development defaults. Production uses config/production.cartaiv.json plus environment secrets."
   }
 }

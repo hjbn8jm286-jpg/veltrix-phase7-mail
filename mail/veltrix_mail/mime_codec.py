@@ -15,6 +15,7 @@ from .security import (
     MAX_MIME_DEPTH,
     MAX_MIME_PARTS,
     assert_no_crlf,
+    assert_safe_rfc5322_headers,
     inspect_attachment,
     normalize_email,
 )
@@ -64,6 +65,7 @@ def parse_rfc5322(raw_bytes: bytes) -> ParsedMessage:
             size=len(raw_bytes),
             limit=MAX_MESSAGE_BYTES,
         )
+    assert_safe_rfc5322_headers(raw_bytes)
     msg = email.message_from_bytes(raw_bytes, policy=email.policy.SMTPUTF8)
 
     # Enforce MIME recursion depth & total part count before decoding payloads

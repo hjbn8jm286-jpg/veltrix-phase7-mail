@@ -11,7 +11,7 @@ from typing import Any
 
 from . import SEC_STANDARD_CLEAR, SEC_STANDARD_TLS
 from .engine import MailEngine
-from .errors import MailError
+from .errors import MailError, RateLimitError
 from .security import validate_mailbox_name
 
 
@@ -709,7 +709,7 @@ class ManagedImapServer:
         self.port = self.requested_port
         self.implicit_tls = implicit_tls
         self.require_tls_for_auth = require_tls_for_auth
-        self.tls_ctx = engine.tls.server_ssl_context(default_domain=default_domain)
+        self.tls_ctx = engine.server_ssl_context(default_domain=default_domain)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._server: asyncio.AbstractServer | None = None
@@ -727,6 +727,34 @@ class ManagedImapServer:
 
             async def _boot() -> None:
                 async def _client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                    peer = writer.get_extra_info("peername")
+                    peer_ip = peer[0] if peer else "127.0.0.1"
+                    if not self.engine.connection_limiter.acquire(peer_ip):
+                        try:
+                            writer.write(b"* BYE Too many connections\r\n")
+                            await writer.drain()
+                        except Exception:
+                            pass
+                        try:
+                            writer.close()
+                            await writer.wait_closed()
+                        except Exception:
+                            pass
+                        return
+                    try:
+                        self.engine.check_rate_limit(
+                            f"imap_ip:{peer_ip}", limit=self.engine.ip_rate_limit_per_min
+                        )
+                    except RateLimitError:
+                        self.engine.connection_limiter.release(peer_ip)
+                        try:
+                            writer.write(b"* BYE Rate limit exceeded\r\n")
+                            await writer.drain()
+                            writer.close()
+                            await writer.wait_closed()
+                        except Exception:
+                            pass
+                        return
                     sess = ImapSession(
                         self.engine,
                         reader,
@@ -735,7 +763,10 @@ class ManagedImapServer:
                         is_tls=self.implicit_tls,
                         require_tls_for_auth=self.require_tls_for_auth,
                     )
-                    await sess.run()
+                    try:
+                        await sess.run()
+                    finally:
+                        self.engine.connection_limiter.release(peer_ip)
 
                 srv = await asyncio.start_server(
                     _client,

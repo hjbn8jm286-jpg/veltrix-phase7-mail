@@ -272,6 +272,12 @@ def _build_genesis(cfg: dict[str, Any]):
         if "mail" in cfg:
             raise
     else:
+        from veltrix_mail.outbound_relay import RelayConfig
+        from veltrix_mail.production import is_production_mode
+
+        production = is_production_mode(cfg)
+        dns_mode = str(mcfg.get("dns_mode") or ("public" if production else "local"))
+        relay_cfg = RelayConfig.from_mapping(mcfg.get("relay") or {})
         mail_engine = MailEngine(
             MailStore(mail_db_path),
             secure_dir=mail_secure_dir,
@@ -283,6 +289,15 @@ def _build_genesis(cfg: dict[str, Any]):
             pulse_engine=pulse_engine,
             treaty_engine=treaty_engine,
             rate_limit_per_min=int((cfg.get("security") or {}).get("rate_limit_per_min") or 120),
+            dns_mode=dns_mode,
+            relay_config=relay_cfg,
+            tls_cert_path=mcfg.get("tls_cert") or os.environ.get("VF_MAIL_TLS_CERT"),
+            tls_key_path=mcfg.get("tls_key") or os.environ.get("VF_MAIL_TLS_KEY"),
+            production=production,
+            ip_rate_limit_per_min=int(mcfg.get("ip_rate_limit_per_min") or 0) or None,
+            user_rate_limit_per_min=int(mcfg.get("user_rate_limit_per_min") or 0) or None,
+            max_connections_per_ip=int(mcfg.get("max_connections_per_ip") or 20),
+            max_accepts_per_min_per_ip=int(mcfg.get("max_accepts_per_min_per_ip") or 60),
         )
         mail_api = MailAPI(mail_engine, resolve_actor=_resolve_pulse_actor)
 
@@ -575,11 +590,24 @@ def create_server(cfg: dict[str, Any] | None = None) -> ThreadingHTTPServer:
     server_cfg = cfg.get("server") or {}
     host = str(server_cfg.get("host") or "127.0.0.1")
     port = int(server_cfg.get("port") or 8787)
-    if server_cfg.get("bind_public") and host in ("0.0.0.0", "::"):
+    if port in (80, 443):
+        raise RuntimeError(
+            "HTTP API refuses ports 80/443 so the existing edge proxy on this host is left untouched."
+        )
+    from veltrix_mail.production import is_production_mode, validate_production_startup
+
+    production = is_production_mode(cfg)
+    if production:
+        validate_production_startup(cfg)
+    if server_cfg.get("bind_public") and host in ("0.0.0.0", "::") and not production:
         raise RuntimeError(
             "Refuses public bind (bind_public + 0.0.0.0). "
             "Keep localhost until later phase approval."
         )
+    if production and host in ("0.0.0.0", "::") and not (cfg.get("mail") or {}).get("allow_public_http"):
+        # Mail ports may be public; the HTTP/JMAP API stays on localhost unless
+        # an operator explicitly opts in after deciding reverse-proxy policy.
+        host = "127.0.0.1"
     log = setup_logging(
         level=str((cfg.get("logging") or {}).get("level") or "INFO"),
         json_logs=bool((cfg.get("logging") or {}).get("json", True)),
@@ -622,30 +650,88 @@ def create_server(cfg: dict[str, Any] | None = None) -> ThreadingHTTPServer:
 
     mcfg = cfg.get("mail") or {}
     cleanup_hooks: list[Any] = []
+    httpd.smtp_submission_server = None  # type: ignore[attr-defined]
     if mcfg.get("enable_servers"):
         from veltrix_mail.imap_server import ManagedImapServer
         from veltrix_mail.smtp_server import ManagedSmtpServer
 
-        smtp_srv = ManagedSmtpServer(
-            mail_engine,
-            host=host,
-            port=int(mcfg.get("smtp_port") or 0),
-            submission_mode=bool(mcfg.get("smtp_submission_mode", False)),
-            auth_require_tls=bool(mcfg.get("smtp_auth_require_tls", True)),
-        )
+        mail_host = str(mcfg.get("bind_host") or host)
+        default_domain = str(mcfg.get("hostname") or "localhost.veltrix.test")
+        inbound_port = mcfg.get("smtp_inbound_port")
+        submission_port = mcfg.get("smtp_submission_port")
+        split_ports = inbound_port is not None or submission_port is not None
+
+        if split_ports:
+            smtp_srv = ManagedSmtpServer(
+                mail_engine,
+                host=mail_host,
+                port=int(inbound_port or 0),
+                submission_mode=False,
+                inbound_only=True,
+                require_starttls=False,
+                auth_required=False,
+                auth_require_tls=True,
+                allow_auth=False,
+                default_domain=default_domain,
+            )
+            smtp_sub = ManagedSmtpServer(
+                mail_engine,
+                host=mail_host,
+                port=int(submission_port or 0),
+                submission_mode=True,
+                inbound_only=False,
+                require_starttls=True,
+                auth_required=True,
+                auth_require_tls=True,
+                allow_auth=True,
+                default_domain=default_domain,
+            )
+            smtp_srv.start()
+            smtp_sub.start()
+            httpd.smtp_submission_server = smtp_sub  # type: ignore[attr-defined]
+            cleanup_hooks.extend([smtp_srv.stop, smtp_sub.stop])
+        else:
+            smtp_srv = ManagedSmtpServer(
+                mail_engine,
+                host=mail_host,
+                port=int(mcfg.get("smtp_port") or 0),
+                submission_mode=bool(mcfg.get("smtp_submission_mode", False)),
+                auth_require_tls=bool(mcfg.get("smtp_auth_require_tls", True)),
+                default_domain=default_domain,
+            )
+            smtp_srv.start()
+            cleanup_hooks.append(smtp_srv.stop)
+
         imap_srv = ManagedImapServer(
             mail_engine,
-            host=host,
+            host=mail_host,
             port=int(mcfg.get("imap_port") or 0),
             implicit_tls=bool(mcfg.get("imap_implicit_tls", False)),
             require_tls_for_auth=bool(mcfg.get("imap_require_tls_for_auth", True)),
+            default_domain=default_domain,
         )
-        smtp_srv.start()
         imap_srv.start()
         mail_engine.start_worker()
+        mail_engine.start_tls_watcher()
         httpd.smtp_server = smtp_srv  # type: ignore[attr-defined]
         httpd.imap_server = imap_srv  # type: ignore[attr-defined]
-        cleanup_hooks.extend([mail_engine.stop_worker, smtp_srv.stop, imap_srv.stop])
+        cleanup_hooks.extend([mail_engine.stop_worker, imap_srv.stop])
+
+        if production:
+            import signal
+
+            def _reload_tls(_signum=None, _frame=None) -> None:
+                try:
+                    if mail_engine.external_certs is not None:
+                        mail_engine.external_certs.reload()
+                except Exception:
+                    log.exception("TLS certificate reload failed")
+
+            try:
+                signal.signal(signal.SIGHUP, _reload_tls)
+            except Exception:
+                pass
+            httpd.reload_tls = _reload_tls  # type: ignore[attr-defined]
 
     edge_srv = None
     edge_port = server_cfg.get("edge_http_port") or os.environ.get("VF_EDGE_HTTP_PORT")

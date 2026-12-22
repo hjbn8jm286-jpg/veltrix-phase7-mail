@@ -23,6 +23,8 @@ from . import (
     SEC_STANDARD_TLS,
 )
 from .dns_auth import DomainTlsManager, EmailAuthService, LocalDnsRegistry, SharedDnsHub
+from .dns_hybrid import HybridDnsResolver
+from .dns_public import DnsPermanentError, DnsTemporaryError, PublicDnsResolver
 from .errors import (
     Conflict,
     Forbidden,
@@ -34,8 +36,18 @@ from .errors import (
     ValidationError,
 )
 from .mime_codec import build_rfc5322, parse_rfc5322
+from .outbound_relay import (
+    OutboundRelayAdapter,
+    RelayConfig,
+    SmtpPermanentError,
+    SmtpTemporaryError,
+    classify_smtp_failure,
+)
+from .ratelimit import ConnectionLimiter
 from .security import (
+    MAX_MESSAGE_BYTES,
     assert_no_crlf,
+    assert_safe_rfc5322_headers,
     hash_password,
     normalize_domain,
     normalize_email,
@@ -45,6 +57,7 @@ from .security import (
     validate_mailbox_name,
     verify_password,
 )
+from .tls_certs import ExternalCertificateStore, TlsCertificateError
 from .store import MailStore, new_id, utc_now
 
 
@@ -62,12 +75,25 @@ class MailEngine:
         pulse_engine=None,
         treaty_engine=None,
         rate_limit_per_min: int = 120,
+        dns_mode: str = "local",
+        public_dns: PublicDnsResolver | None = None,
+        relay_config: RelayConfig | None = None,
+        tls_cert_path: str | Path | None = None,
+        tls_key_path: str | Path | None = None,
+        production: bool = False,
+        ip_rate_limit_per_min: int | None = None,
+        user_rate_limit_per_min: int | None = None,
+        max_connections_per_ip: int = 20,
+        max_accepts_per_min_per_ip: int = 60,
     ):
         self.store = store
         self.secure_dir = Path(secure_dir)
         self.secure_dir.mkdir(parents=True, exist_ok=True)
         self.hostname = hostname
-        self.dns = LocalDnsRegistry(store, shared_hub=shared_dns_hub)
+        self.production = bool(production)
+        self.dns_mode = str(dns_mode or "local").strip().lower()
+        self.local_dns = LocalDnsRegistry(store, shared_hub=shared_dns_hub)
+        self.dns = HybridDnsResolver(self.local_dns, mode=self.dns_mode, public=public_dns)
         self.tls = DomainTlsManager(self.secure_dir)
         self.auth = EmailAuthService(store, self.dns, secure_dir=self.secure_dir, hostname=hostname)
         self.genesis = genesis_engine
@@ -76,18 +102,79 @@ class MailEngine:
         self.pulse = pulse_engine
         self.treaty = treaty_engine
         self.rate_limit_per_min = rate_limit_per_min
+        self.ip_rate_limit_per_min = int(ip_rate_limit_per_min or max(rate_limit_per_min * 2, 60))
+        self.user_rate_limit_per_min = int(user_rate_limit_per_min or rate_limit_per_min)
+        self.max_message_bytes = MAX_MESSAGE_BYTES
+        self.connection_limiter = ConnectionLimiter(
+            max_concurrent_per_ip=max_connections_per_ip,
+            max_accepts_per_min_per_ip=max_accepts_per_min_per_ip,
+        )
+        self.relay_config = relay_config
+        self.relay = (
+            OutboundRelayAdapter(relay_config, hostname=hostname) if relay_config and relay_config.enabled else None
+        )
+        if self.relay is not None:
+            ca = str(self.tls.ca_crt_path)
+            if ca not in self.relay.extra_ca_files:
+                self.relay.extra_ca_files.append(ca)
 
         self._idle_lock = threading.RLock()
         self._queue_lock = threading.Lock()
         self._idle_waiters: dict[str, list[threading.Event]] = {}
         self._worker_stop = threading.Event()
         self._worker_thread: threading.Thread | None = None
+        self._tls_watch_stop = threading.Event()
+        self._tls_watch_thread: threading.Thread | None = None
         self._extra_ca_files: list[str] = [str(self.tls.ca_crt_path)]
+        self.external_certs: ExternalCertificateStore | None = None
+        if tls_cert_path or tls_key_path or self.production:
+            self.external_certs = ExternalCertificateStore(
+                tls_cert_path, tls_key_path, production=self.production
+            )
+            if self.production and (self.external_certs is None or not self.external_certs.available):
+                raise TlsCertificateError("production mode requires readable external TLS certificates")
+
+    def server_ssl_context(self, default_domain: str = "localhost.veltrix.test"):
+        if self.external_certs is not None and self.external_certs.available:
+            return self.external_certs.context
+        if self.production:
+            raise TlsCertificateError("production mode refuses self-signed DomainTlsManager certificates")
+        return self.tls.server_ssl_context(default_domain=default_domain)
+
+    def reload_tls(self) -> bool:
+        if self.external_certs is None:
+            return False
+        return self.external_certs.maybe_reload() or True
+
+    def start_tls_watcher(self, *, interval_s: float = 2.0) -> None:
+        if self.external_certs is None or (self._tls_watch_thread and self._tls_watch_thread.is_alive()):
+            return
+        self._tls_watch_stop.clear()
+
+        def _loop() -> None:
+            while not self._tls_watch_stop.is_set():
+                try:
+                    self.external_certs.maybe_reload()
+                except Exception:
+                    if self.production:
+                        pass
+                self._tls_watch_stop.wait(interval_s)
+
+        self._tls_watch_thread = threading.Thread(target=_loop, daemon=True, name="vmail-tls-watch")
+        self._tls_watch_thread.start()
+
+    def stop_tls_watcher(self) -> None:
+        self._tls_watch_stop.set()
+        if self._tls_watch_thread and self._tls_watch_thread.is_alive():
+            self._tls_watch_thread.join(timeout=3.0)
+        self._tls_watch_thread = None
 
     def register_trusted_ca(self, ca_path: str | Path) -> None:
         p = str(ca_path)
         if p not in self._extra_ca_files:
             self._extra_ca_files.append(p)
+        if self.relay is not None and p not in self.relay.extra_ca_files:
+            self.relay.extra_ca_files.append(p)
 
     # ----- audit & rate limit -----
     def audit(
@@ -936,6 +1023,21 @@ class MailEngine:
         authenticated_account: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # Validate CRLF / address syntax
+        if len(raw_bytes) > self.max_message_bytes:
+            raise SecurityError(
+                "message exceeds MAX_MESSAGE_BYTES",
+                size=len(raw_bytes),
+                limit=self.max_message_bytes,
+                code="552 5.3.4",
+            )
+        assert_safe_rfc5322_headers(raw_bytes)
+        if peer_ip:
+            self.check_rate_limit(f"smtp_msg_ip:{peer_ip}", limit=self.ip_rate_limit_per_min)
+        if authenticated_account is not None:
+            self.check_rate_limit(
+                f"smtp_user:{authenticated_account['account_id']}",
+                limit=self.user_rate_limit_per_min,
+            )
         norm_from = normalize_email(mail_from) if mail_from else ""
         norm_rcpts = [normalize_email(r) for r in rcpt_tos]
         if not norm_rcpts:
@@ -1107,28 +1209,57 @@ class MailEngine:
             r["rcpt_addrs"] = json.loads(r.pop("rcpt_addrs_json"))
         return rows
 
+    def _deliver_via_relay(self, *, from_addr: str, rcpts: list[str], target_domain: str, raw_bytes: bytes) -> str:
+        if self.relay is None:
+            raise SmtpTemporaryError("outbound relay is not configured")
+        if self.dns_mode in ("public", "hybrid") and not self.is_local_domain(target_domain):
+            try:
+                mxs = self.dns.query_mx(target_domain)
+            except DnsTemporaryError as exc:
+                raise SmtpTemporaryError(f"temporary MX lookup failure for {target_domain}: {exc}") from exc
+            except DnsPermanentError as exc:
+                raise SmtpPermanentError(f"no usable MX for {target_domain}: {exc}") from exc
+            if not mxs:
+                raise SmtpPermanentError(f"no MX record for {target_domain}")
+        return self.relay.deliver(from_addr=from_addr, rcpts=rcpts, raw_bytes=raw_bytes)
+
     def _deliver_via_smtp(self, *, from_addr: str, rcpts: list[str], target_domain: str, raw_bytes: bytes) -> str:
-        mxs = self.dns.query_mx(target_domain)
+        # Production / configured relay: external destinations leave via 587/465, never TCP 25.
+        if self.relay is not None and not self.is_local_domain(target_domain):
+            return self._deliver_via_relay(
+                from_addr=from_addr, rcpts=rcpts, target_domain=target_domain, raw_bytes=raw_bytes
+            )
+
+        try:
+            mxs = self.dns.query_mx(target_domain)
+        except DnsTemporaryError as exc:
+            raise SmtpTemporaryError(f"temporary MX lookup failure for {target_domain}: {exc}") from exc
+        except DnsPermanentError as exc:
+            raise SmtpPermanentError(f"no usable MX for {target_domain}: {exc}") from exc
         if not mxs:
-            raise RuntimeError(f"no MX record for {target_domain}")
+            raise SmtpPermanentError(f"no MX record for {target_domain}")
         last_exc: Exception | None = None
         for rec in mxs:
             rd = rec["rdata"] if isinstance(rec["rdata"], dict) else {"host": str(rec["rdata"]), "port": 25}
             host = str(rd.get("ip") or rd.get("host") or "127.0.0.1")
             sni_host = str(rd.get("host") or target_domain)
-            port = int(rd.get("port") or 2525)
+            default_port = 25 if self.dns_mode in ("public", "hybrid") else 2525
+            port = int(rd.get("port") or default_port)
             tls_mode = str(rd.get("tls_mode") or "starttls")
             try:
                 ctx = ssl.create_default_context()
                 ca_list = list(self._extra_ca_files)
                 if self.dns.shared_hub is not None:
                     ca_list.extend(self.dns.shared_hub.trusted_ca_files())
+                if self.relay_config is not None:
+                    ca_list.extend(self.relay_config.extra_ca_files)
                 for ca in ca_list:
                     if Path(ca).exists():
                         ctx.load_verify_locations(cafile=ca)
                 with smtplib.SMTP(timeout=8.0) as client:
+                    client._host = sni_host  # noqa: SLF001
                     client.connect(host, port)
-                    # Override client._host for TLS SNI/hostname check against domain cert
+                    # Keep SNI/hostname check against the MX hostname, not the raw IP.
                     client._host = sni_host  # noqa: SLF001
                     client.ehlo(self.hostname)
                     if tls_mode != "clear" and client.has_extn("starttls"):
@@ -1143,7 +1274,11 @@ class MailEngine:
                     return SEC_STANDARD_TLS if used_tls else SEC_STANDARD_CLEAR
             except Exception as exc:
                 last_exc = exc
-        raise RuntimeError(f"SMTP delivery failed to {target_domain}: {last_exc}")
+        kind = classify_smtp_failure(last_exc) if last_exc is not None else "temporary"
+        msg = f"SMTP delivery failed to {target_domain}: {last_exc}"
+        if kind == "permanent":
+            raise SmtpPermanentError(msg)
+        raise SmtpTemporaryError(msg)
 
     def _emit_dsn_bounce(self, job: dict[str, Any], error_msg: str) -> None:
         try:
@@ -1216,7 +1351,8 @@ class MailEngine:
                     sent += 1
                 except Exception as exc:
                     err_str = str(exc)[:300]
-                    if attempts >= int(job["max_attempts"]):
+                    permanent = isinstance(exc, SmtpPermanentError) or classify_smtp_failure(exc) == "permanent"
+                    if permanent or attempts >= int(job["max_attempts"]):
                         self.store.execute(
                             "UPDATE outbound_queue SET state='failed_permanent', attempts=?, last_error=?, updated_at=? WHERE job_id=?",
                             (attempts, err_str, utc_now(), job["job_id"]),
@@ -1257,6 +1393,7 @@ class MailEngine:
         if self._worker_thread and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=3.0)
         self._worker_thread = None
+        self.stop_tls_watcher()
 
     # ----- 7.0.3 Dual-System Fusion: Email <-> Veltrix Federation -----
     def _find_active_treaty_for_domain(self, target_domain_id: str) -> str | None:
