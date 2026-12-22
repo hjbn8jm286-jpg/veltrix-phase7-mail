@@ -13,6 +13,17 @@ from .errors import Forbidden, MailError, NotFound, Unauthorized, ValidationErro
 from .jmap_api import JmapDispatcher
 
 
+def _as_mail_unauthorized(exc: BaseException) -> Unauthorized | None:
+    """Map Genesis/auth Unauthorized failures onto the mail HTTP 401 error."""
+    if isinstance(exc, Unauthorized):
+        return exc
+    status = getattr(exc, "http_status", None)
+    if status == 401 or exc.__class__.__name__ == "Unauthorized":
+        message = getattr(exc, "message", None) or str(exc) or "authentication required"
+        return Unauthorized(str(message))
+    return None
+
+
 class MailAPI:
     def __init__(
         self,
@@ -44,7 +55,13 @@ class MailAPI:
             return acc["email_address"], acc
 
         if self.resolve_actor is not None:
-            actor = self.resolve_actor(headers)
+            try:
+                actor = self.resolve_actor(headers)
+            except Exception as exc:
+                mapped = _as_mail_unauthorized(exc)
+                if mapped is not None:
+                    raise mapped from exc
+                raise
             if self.engine._is_identity_revoked(actor):
                 raise Forbidden("identity revoked")
             # If actor is an Identity ID bound to a mail account, attach that account
@@ -363,6 +380,9 @@ class MailAPI:
         except MailError as exc:
             return exc.http_status, exc.to_dict(), "application/json"
         except Exception as exc:
+            mapped = _as_mail_unauthorized(exc)
+            if mapped is not None:
+                return mapped.http_status, mapped.to_dict(), "application/json"
             return 500, {"ok": False, "error": "internal", "message": str(exc)}, "application/json"
 
     def _require_service_actor(self, bound_acc: dict[str, Any] | None, headers: dict[str, str]) -> None:

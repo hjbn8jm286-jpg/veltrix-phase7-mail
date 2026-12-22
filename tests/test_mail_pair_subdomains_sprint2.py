@@ -507,6 +507,57 @@ class TestPairHttpApiAndJmap(unittest.TestCase):
             pass
         self.tmp.cleanup()
 
+    def test_http_auth_status_codes_for_pair_and_mail_endpoints(self) -> None:
+        pair_body = {
+            "pair_id": "pair-http-auth",
+            "pair_label": "authpair",
+            "parent_domain": "cartaiv.test",
+            "peers": [
+                {"local_part": "alice", "password": "alice-pair-pw", "hpke_pk": self.alice_pk},
+                {"local_part": "bob", "password": "bob-pair-pw", "hpke_pk": self.bob_pk},
+            ],
+        }
+        st, missing = _http_json(
+            self.url + "/v1/mail/domains/pair",
+            method="POST",
+            body=pair_body,
+        )
+        self.assertEqual(st, 401, missing)
+        self.assertEqual(missing.get("error"), "unauthorized")
+
+        st, invalid = _http_json(
+            self.url + "/v1/mail/domains/pair",
+            method="POST",
+            body=pair_body,
+            headers={"Authorization": "Bearer not-a-real-token"},
+        )
+        self.assertEqual(st, 401, invalid)
+        self.assertEqual(invalid.get("error"), "unauthorized")
+
+        st, mailbox = _http_json(
+            self.url + "/v1/mail/domains/pair",
+            method="POST",
+            body=pair_body,
+            headers={"Authorization": _basic("alice@cartaiv.test", "alice-std-pw")},
+        )
+        self.assertEqual(st, 403, mailbox)
+
+        st, delegate = _http_json(
+            self.url + "/v1/mail/domains/pair",
+            method="POST",
+            body=pair_body,
+            headers={"Authorization": "Bearer dev-delegate-a1-token"},
+        )
+        self.assertEqual(st, 403, delegate)
+
+        st, messages_missing = _http_json(self.url + "/v1/mail/messages?mailbox=INBOX")
+        self.assertEqual(st, 401, messages_missing)
+        st, messages_invalid = _http_json(
+            self.url + "/v1/mail/messages?mailbox=INBOX",
+            headers={"Authorization": "Bearer not-a-real-token"},
+        )
+        self.assertEqual(st, 401, messages_invalid)
+
     def test_http_pair_lifecycle_allowlist_jmap_and_receipts(self) -> None:
         st, denied = _http_json(
             self.url + "/v1/mail/domains/pair",
