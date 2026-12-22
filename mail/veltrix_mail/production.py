@@ -75,8 +75,14 @@ def validate_production_startup(cfg: dict[str, Any]) -> None:
     except TlsCertificateError as exc:
         raise ProductionConfigError(str(exc)) from exc
 
+    relay = mail.get("relay") or {}
+    if str(relay.get("password") or "").strip():
+        raise ProductionConfigError(
+            "production mode refuses a relay password in config; "
+            "set VF_MAIL_RELAY_PASSWORD or VF_MAIL_RELAY_PASSWORD_FILE"
+        )
     relay_host = (
-        ((mail.get("relay") or {}).get("host"))
+        relay.get("host")
         or os.environ.get("VF_MAIL_RELAY_HOST")
         or ""
     )
