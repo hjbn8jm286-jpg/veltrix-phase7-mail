@@ -375,6 +375,102 @@ class TestPairProvisioningAndAllowlist(unittest.TestCase):
         again = self.engine.unbind_pair("pair-alice-bob-1")
         self.assertTrue(again["idempotent"])
 
+    def test_provision_inherits_tenant_and_stores_hpke_keys(self) -> None:
+        created = self._provision()
+        pair = created["pair"]
+        parent = self.engine.get_domain("cartaiv.test")
+        child = self.engine.get_domain("alicebob.cartaiv.test")
+        self.assertEqual(child["tenant_id"], parent["tenant_id"])
+        self.assertEqual(child["parent_domain"], "cartaiv.test")
+        self.assertEqual(int(child["is_subdomain"]), 1)
+        peers = {p["email_address"]: p for p in pair["peers"]}
+        self.assertEqual(peers["alice@alicebob.cartaiv.test"]["hpke_pk"], self.alice_pk)
+        self.assertEqual(peers["bob@alicebob.cartaiv.test"]["hpke_pk"], self.bob_pk)
+
+        with self.assertRaises(ValidationError):
+            self.engine.provision_pair(
+                pair_id="pair-bad-hpke",
+                pair_label="badhpke",
+                parent_domain="cartaiv.test",
+                peers=[
+                    {"local_part": "alice", "password": "alice-pair-pw", "hpke_pk": "not-a-key"},
+                    {"local_part": "bob", "password": "bob-pair-pw", "hpke_pk": self.bob_pk},
+                ],
+            )
+
+    def test_header_from_spoof_and_cross_pair_are_rejected(self) -> None:
+        self._provision()
+        carol_sk, carol_pk = _hpke_keypair()
+        dave_sk, dave_pk = _hpke_keypair()
+        _ = (carol_sk, dave_sk)
+        self.engine.provision_pair(
+            pair_id="pair-carol-dave-1",
+            pair_label="caroldave",
+            parent_domain="cartaiv.test",
+            peers=[
+                {"local_part": "carol", "password": "carol-pair-pw", "hpke_pk": carol_pk},
+                {"local_part": "dave", "password": "dave-pair-pw", "hpke_pk": dave_pk},
+            ],
+        )
+        alice = self.engine.get_account("alice@alicebob.cartaiv.test")
+        bob = self.engine.get_account("bob@alicebob.cartaiv.test")
+        envelope = _seal(self.bob_pk, SECRET_AB, b"aad-ab")
+
+        with self.assertRaises(Forbidden):
+            self.engine.send_smart(
+                sender_account_id=alice["account_id"],
+                to_addrs=["dave@caroldave.cartaiv.test"],
+                hpke_envelope=envelope,
+                subject="",
+                text_body="",
+            )
+
+        with self.assertRaises((SecurityError, Forbidden)):
+            self.engine.receive_smtp_message(
+                mail_from="bob@alicebob.cartaiv.test",
+                rcpt_tos=["alice@alicebob.cartaiv.test"],
+                raw_bytes=(
+                    b"From: attacker@external.test\r\n"
+                    b"To: alice@alicebob.cartaiv.test\r\n"
+                    b"Subject: spoof\r\n"
+                    b"Message-ID: <spoof-1@external.test>\r\n"
+                    b"\r\n"
+                    b"spoofed header From\r\n"
+                ),
+                authenticated_account=bob,
+            )
+        self.assertEqual(self.engine.list_messages(alice["account_id"], mailbox_name="INBOX"), [])
+
+        with smtplib.SMTP("127.0.0.1", self.inbound.port, timeout=5) as c:
+            c.ehlo("mx.gmail.example")
+            c.mail("user@gmail.example")
+            code, resp = c.rcpt("alice@alicebob.cartaiv.test")
+            self.assertEqual(code, 550, resp)
+            self.assertIn(b"5.7.1", resp)
+
+        std = self.engine.send_smart(
+            sender_account_id=self.engine.get_account("alice@cartaiv.test")["account_id"],
+            to_addrs=["carol@cartaiv.test"],
+            subject="still open",
+            text_body="standard accounts stay unrestricted",
+        )
+        self.assertEqual(std["security_level"], "STANDARD TLS")
+
+    def test_plaintext_letter_fields_rejected_even_with_envelope(self) -> None:
+        self._provision()
+        alice = self.engine.get_account("alice@alicebob.cartaiv.test")
+        envelope = _seal(self.bob_pk, SECRET_AB, b"aad-ab")
+        with self.assertRaises(SecurityError):
+            self.engine.send_smart(
+                sender_account_id=alice["account_id"],
+                to_addrs=["bob@alicebob.cartaiv.test"],
+                hpke_envelope=envelope,
+                subject="leaked subject",
+                text_body="",
+            )
+        bob = self.engine.get_account("bob@alicebob.cartaiv.test")
+        self.assertEqual(self.engine.list_messages(bob["account_id"], mailbox_name="INBOX"), [])
+
 
 class TestPairHttpApiAndJmap(unittest.TestCase):
     def setUp(self) -> None:
@@ -428,6 +524,22 @@ class TestPairHttpApiAndJmap(unittest.TestCase):
         )
         self.assertEqual(st, 403, denied)
 
+        st, delegate_denied = _http_json(
+            self.url + "/v1/mail/domains/pair",
+            method="POST",
+            body={
+                "pair_id": "pair-http-delegate",
+                "pair_label": "delegab",
+                "parent_domain": "cartaiv.test",
+                "peers": [
+                    {"local_part": "alice", "password": "alice-pair-pw", "hpke_pk": self.alice_pk},
+                    {"local_part": "bob", "password": "bob-pair-pw", "hpke_pk": self.bob_pk},
+                ],
+            },
+            headers={"Authorization": "Bearer dev-delegate-a1-token"},
+        )
+        self.assertEqual(st, 403, delegate_denied)
+
         st, created = _http_json(
             self.url + "/v1/mail/domains/pair",
             method="POST",
@@ -444,6 +556,31 @@ class TestPairHttpApiAndJmap(unittest.TestCase):
         )
         self.assertEqual(st, 200, created)
         self.assertEqual(created["pair"]["pair_domain"], "httpab.cartaiv.test")
+        self.assertFalse(created["idempotent"])
+        parent = self.engine.get_domain("cartaiv.test")
+        child = self.engine.get_domain("httpab.cartaiv.test")
+        self.assertEqual(child["tenant_id"], parent["tenant_id"])
+        peers = {p["email_address"]: p["hpke_pk"] for p in created["pair"]["peers"]}
+        self.assertEqual(peers["alice@httpab.cartaiv.test"], self.alice_pk)
+        self.assertEqual(peers["bob@httpab.cartaiv.test"], self.bob_pk)
+
+        st, again = _http_json(
+            self.url + "/v1/mail/domains/pair",
+            method="POST",
+            body={
+                "pair_id": "pair-http-1",
+                "pair_label": "httpab",
+                "parent_domain": "cartaiv.test",
+                "peers": [
+                    {"local_part": "alice", "password": "alice-pair-pw", "hpke_pk": self.alice_pk},
+                    {"local_part": "bob", "password": "bob-pair-pw", "hpke_pk": self.bob_pk},
+                ],
+            },
+            headers={"Authorization": OP_AUTH},
+        )
+        self.assertEqual(st, 200, again)
+        self.assertTrue(again["idempotent"])
+        self.assertEqual(again["pair"]["pair_domain"], "httpab.cartaiv.test")
 
         st, reserved = _http_json(
             self.url + "/v1/mail/domains/pair",
@@ -510,6 +647,7 @@ class TestPairHttpApiAndJmap(unittest.TestCase):
         )
         self.assertEqual(st, 200, jmap)
         email_obj = jmap["methodResponses"][0][1]["list"][0]
+        self.assertEqual(email_obj["security_level"], "FEDERATION HPKE E2EE")
         self.assertEqual(email_obj["veltrixSecurityLevel"], "FEDERATION HPKE E2EE")
         self.assertEqual(email_obj["veltrixDurabilityLevel"], "D3")
         self.assertEqual(email_obj["veltrixReceipt"]["status"], "persisted")
@@ -569,6 +707,8 @@ class TestPairHttpApiAndJmap(unittest.TestCase):
         )
         self.assertEqual(st, 200, unbound)
         self.assertEqual(unbound["pair"]["status"], "revoked")
+        audit = self.engine.store.fetchall("SELECT action FROM mail_audit WHERE action='mail.pair.unbind'")
+        self.assertTrue(audit)
 
         st, after = _http_json(
             self.url + "/v1/mail/send",

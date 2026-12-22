@@ -19,9 +19,11 @@ class MailAPI:
         engine: MailEngine,
         *,
         resolve_actor: Callable[[dict[str, str]], str] | None = None,
+        service_authorizer: Callable[[dict[str, str]], bool] | None = None,
     ):
         self.engine = engine
         self.resolve_actor = resolve_actor
+        self.service_authorizer = service_authorizer
         self.jmap = JmapDispatcher(engine)
 
     def _authenticate_http(self, headers: dict[str, str], qs: dict[str, str]) -> tuple[str, dict[str, Any] | None]:
@@ -163,7 +165,7 @@ class MailAPI:
                 return 200, {"ok": True, "domains": self.engine.list_domains(tenant_id=tid)}, "application/json"
 
             if m == "POST" and path == "/v1/mail/domains/pair":
-                self._require_service_actor(bound_acc)
+                self._require_service_actor(bound_acc, headers)
                 peers = data.get("peers") or data.get("accounts") or []
                 if not peers and data.get("peer_a") and data.get("peer_b"):
                     peers = [data.get("peer_a"), data.get("peer_b")]
@@ -177,7 +179,7 @@ class MailAPI:
                 return 200, res, "application/json"
 
             if m == "GET" and path == "/v1/mail/domains/pair":
-                self._require_service_actor(bound_acc)
+                self._require_service_actor(bound_acc, headers)
                 key = qs.get("pair_id") or qs.get("pair_domain") or ""
                 if not key:
                     raise ValidationError("pair_id or pair_domain query parameter required")
@@ -185,7 +187,7 @@ class MailAPI:
 
             pair_m = re.fullmatch(r"/v1/mail/domains/pair/([^/]+)", path)
             if pair_m:
-                self._require_service_actor(bound_acc)
+                self._require_service_actor(bound_acc, headers)
                 pair_key = pair_m.group(1)
                 if m == "GET":
                     return 200, {"ok": True, "pair": self.engine.get_pair(pair_key)}, "application/json"
@@ -363,8 +365,10 @@ class MailAPI:
         except Exception as exc:
             return 500, {"ok": False, "error": "internal", "message": str(exc)}, "application/json"
 
-    def _require_service_actor(self, bound_acc: dict[str, Any] | None) -> None:
+    def _require_service_actor(self, bound_acc: dict[str, Any] | None, headers: dict[str, str]) -> None:
         if bound_acc is not None:
+            raise Forbidden("pair provisioning requires a service/operator token")
+        if self.service_authorizer is not None and not self.service_authorizer(headers):
             raise Forbidden("pair provisioning requires a service/operator token")
 
     def _authorize_account(self, account_id_or_email: str, bound_acc: dict[str, Any] | None) -> dict[str, Any]:

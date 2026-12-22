@@ -51,12 +51,14 @@ from .pair import (
     HPKE_SUITE,
     PAIR_STATUS_ACTIVE,
     PAIR_STATUS_REVOKED,
+    assert_no_letter_plaintext,
     derive_pair_label,
     envelope_content_digest,
     normalize_pair_id,
     normalize_pair_label,
     pair_domain_for,
     validate_hpke_envelope,
+    validate_hpke_public_key,
 )
 from .ratelimit import ConnectionLimiter
 from .security import (
@@ -1110,9 +1112,10 @@ class MailEngine:
         if authenticated_account is not None and parsed.from_addr != authenticated_account["email_address"]:
             raise Forbidden("Header From spoofing denied", code="553 5.7.1")
         self.enforce_pair_transport_policy(
-            sender=parsed.from_addr,
+            sender=sender_for_pair,
             recipients=norm_rcpts,
             channel="smtp",
+            header_from=parsed.from_addr,
         )
 
         delivered_ids: list[str] = []
@@ -2236,8 +2239,12 @@ class MailEngine:
         if sender_pair is None or sender_pair["status"] != PAIR_STATUS_ACTIVE:
             raise Forbidden("pair subdomain is unbound; outbound delivery blocked")
         envelope = validate_hpke_envelope(hpke_envelope)
-        # Plaintext fields are discarded: the server never stores Letter content.
-        _ = (subject, text_body, html_body, attachments)
+        assert_no_letter_plaintext(
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            attachments=attachments,
+        )
         return self._deliver_pair_letter(sender=sender, recipient=to_addrs[0], pair=sender_pair, hpke_envelope=envelope)
 
     def _sign_domain_or_parent(self, domain: str, raw_bytes: bytes) -> tuple[bytes, dict[str, str]]:
@@ -2431,9 +2438,7 @@ class MailEngine:
             if local in seen_locals:
                 raise ValidationError("pair peers must be distinct")
             seen_locals.add(local)
-            hpke_pk = str(peer.get("hpke_pk") or peer.get("hpke_public_key") or "").strip()
-            if not hpke_pk:
-                raise ValidationError("each pair peer requires an HPKE public key")
+            hpke_pk = validate_hpke_public_key(peer.get("hpke_pk") or peer.get("hpke_public_key"))
             password = str(peer.get("password") or "")
             if len(password) < 4:
                 raise ValidationError("each pair peer requires a password of at least 4 characters")

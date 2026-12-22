@@ -224,6 +224,13 @@ def _build_genesis(cfg: dict[str, Any]):
         prin = auth.authenticate(headers.get("Authorization") or headers.get("authorization"))
         return prin.principal_id
 
+    def _authorize_mail_service(headers: dict[str, str]) -> bool:
+        try:
+            prin = auth.authenticate(headers.get("Authorization") or headers.get("authorization"))
+        except Exception:
+            return False
+        return bool(prin.is_operator)
+
     def _resolve_vault_actor(headers: dict[str, str]) -> str | None:
         hdr = headers.get("Authorization") or headers.get("authorization")
         if not hdr:
@@ -299,7 +306,11 @@ def _build_genesis(cfg: dict[str, Any]):
             max_connections_per_ip=int(mcfg.get("max_connections_per_ip") or 20),
             max_accepts_per_min_per_ip=int(mcfg.get("max_accepts_per_min_per_ip") or 60),
         )
-        mail_api = MailAPI(mail_engine, resolve_actor=_resolve_pulse_actor)
+        mail_api = MailAPI(
+            mail_engine,
+            resolve_actor=_resolve_pulse_actor,
+            service_authorizer=_authorize_mail_service,
+        )
 
         def _on_treaty_mail_ingress(env: dict[str, Any]) -> None:
             meta = env.get("encryption_metadata") or {}
