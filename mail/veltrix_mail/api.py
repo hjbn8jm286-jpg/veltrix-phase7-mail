@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 
 from . import SEC_FEDERATION_MLS_E2EE, __protocol_imap__, __protocol_jmap__, __protocol_smtp__, __version__
 from .engine import MailEngine
-from .errors import Forbidden, MailError, Unauthorized, ValidationError
+from .errors import Forbidden, MailError, NotFound, Unauthorized, ValidationError
 from .jmap_api import JmapDispatcher
 
 
@@ -162,6 +162,37 @@ class MailAPI:
                 tid = bound_acc["tenant_id"] if bound_acc else qs.get("tenant_id")
                 return 200, {"ok": True, "domains": self.engine.list_domains(tenant_id=tid)}, "application/json"
 
+            if m == "POST" and path == "/v1/mail/domains/pair":
+                self._require_service_actor(bound_acc)
+                peers = data.get("peers") or data.get("accounts") or []
+                if not peers and data.get("peer_a") and data.get("peer_b"):
+                    peers = [data.get("peer_a"), data.get("peer_b")]
+                res = self.engine.provision_pair(
+                    pair_id=str(data.get("pair_id") or ""),
+                    pair_label=data.get("pair_label") or data.get("label"),
+                    parent_domain=str(data.get("parent_domain") or "cartaiv.com"),
+                    peers=list(peers),
+                    actor=actor,
+                )
+                return 200, res, "application/json"
+
+            if m == "GET" and path == "/v1/mail/domains/pair":
+                self._require_service_actor(bound_acc)
+                key = qs.get("pair_id") or qs.get("pair_domain") or ""
+                if not key:
+                    raise ValidationError("pair_id or pair_domain query parameter required")
+                return 200, {"ok": True, "pair": self.engine.get_pair(key)}, "application/json"
+
+            pair_m = re.fullmatch(r"/v1/mail/domains/pair/([^/]+)", path)
+            if pair_m:
+                self._require_service_actor(bound_acc)
+                pair_key = pair_m.group(1)
+                if m == "GET":
+                    return 200, {"ok": True, "pair": self.engine.get_pair(pair_key)}, "application/json"
+                if m == "DELETE":
+                    purge = str(qs.get("purge") or data.get("purge") or "").lower() in ("1", "true", "yes")
+                    return 200, self.engine.unbind_pair(pair_key, purge=purge, actor=actor), "application/json"
+
             rot_m = re.fullmatch(r"/v1/mail/domains/([^/]+)/dkim/rotate", path)
             if m == "POST" and rot_m:
                 res = self.engine.rotate_dkim(
@@ -279,6 +310,26 @@ class MailAPI:
                 acc = self._resolve_target_account(qs.get("account"), bound_acc)
                 return 200, {"ok": True, "message": self.engine.get_message(acc["account_id"], msg_m.group(1))}, "application/json"
 
+            if m == "GET" and path == "/v1/mail/receipts":
+                acc = self._resolve_target_account(qs.get("account"), bound_acc)
+                recs = self.engine.list_receipts(recipient=acc["email_address"])
+                if qs.get("msg_id"):
+                    rec = self.engine.get_receipt_for_message(qs["msg_id"])
+                    recs = [rec] if rec else []
+                return 200, {"ok": True, "receipts": recs, "count": len(recs)}, "application/json"
+
+            rcpt_m = re.fullmatch(r"/v1/mail/receipts/([^/]+)", path)
+            if m == "GET" and rcpt_m:
+                acc = self._resolve_target_account(qs.get("account"), bound_acc)
+                rec = self.engine.get_receipt(rcpt_m.group(1))
+                if rec is None:
+                    rec = self.engine.get_receipt_for_message(rcpt_m.group(1))
+                if rec is None:
+                    raise NotFound("receipt not found")
+                if rec.get("recipient") != acc["email_address"] and rec.get("sender") != acc["email_address"]:
+                    raise Forbidden("receipt not visible to this account")
+                return 200, {"ok": True, "receipt": rec}, "application/json"
+
             if m == "GET" and path == "/v1/mail/queue":
                 acc_id = bound_acc["account_id"] if bound_acc else qs.get("account")
                 return 200, {"ok": True, "queue": self.engine.list_queue(account_id=acc_id)}, "application/json"
@@ -311,6 +362,10 @@ class MailAPI:
             return exc.http_status, exc.to_dict(), "application/json"
         except Exception as exc:
             return 500, {"ok": False, "error": "internal", "message": str(exc)}, "application/json"
+
+    def _require_service_actor(self, bound_acc: dict[str, Any] | None) -> None:
+        if bound_acc is not None:
+            raise Forbidden("pair provisioning requires a service/operator token")
 
     def _authorize_account(self, account_id_or_email: str, bound_acc: dict[str, Any] | None) -> dict[str, Any]:
         acc = self.engine.get_account(account_id_or_email)
