@@ -206,12 +206,50 @@ CREATE TABLE IF NOT EXISTS state_seq (
     val INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mail_pairs (
+    pair_id TEXT PRIMARY KEY,
+    pair_label TEXT NOT NULL,
+    pair_domain TEXT NOT NULL UNIQUE,
+    parent_domain TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    purge_on_revoke INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS mail_pair_peers (
+    pair_id TEXT NOT NULL,
+    email_address TEXT NOT NULL,
+    local_part TEXT NOT NULL,
+    hpke_pk TEXT NOT NULL,
+    identity_id TEXT,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY (pair_id, email_address)
+);
+
+CREATE TABLE IF NOT EXISTS mail_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    msg_id TEXT NOT NULL,
+    federation_msg_id TEXT,
+    pair_id TEXT,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    durability_level TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_acc ON messages(account_id, received_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(account_id, thread_id);
 CREATE INDEX IF NOT EXISTS idx_messages_mid ON messages(account_id, message_id_hdr);
 CREATE INDEX IF NOT EXISTS idx_mbmsg_msg ON mailbox_messages(msg_id);
 CREATE INDEX IF NOT EXISTS idx_queue_state ON outbound_queue(state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_dns_qname ON dns_records(qname, rtype);
+CREATE INDEX IF NOT EXISTS idx_pair_peers_email ON mail_pair_peers(email_address);
+CREATE INDEX IF NOT EXISTS idx_receipts_msg ON mail_receipts(msg_id);
+CREATE INDEX IF NOT EXISTS idx_receipts_pair ON mail_receipts(pair_id, created_at DESC);
 """
 
 
@@ -235,11 +273,59 @@ class MailStore:
             conn = self._connect()
             try:
                 conn.executescript(SCHEMA_SQL)
+                self._migrate(conn)
                 conn.execute(
                     "INSERT OR IGNORE INTO state_seq(name, val) VALUES ('modseq', 1)"
                 )
             finally:
                 conn.close()
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Idempotent additive migrations for existing Sprint 1 databases."""
+        msg_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "durability_level" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN durability_level TEXT")
+        if "receipt_id" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN receipt_id TEXT")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS mail_pairs (
+                pair_id TEXT PRIMARY KEY,
+                pair_label TEXT NOT NULL,
+                pair_domain TEXT NOT NULL UNIQUE,
+                parent_domain TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                revoked_at TEXT,
+                purge_on_revoke INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS mail_pair_peers (
+                pair_id TEXT NOT NULL,
+                email_address TEXT NOT NULL,
+                local_part TEXT NOT NULL,
+                hpke_pk TEXT NOT NULL,
+                identity_id TEXT,
+                account_id TEXT NOT NULL,
+                PRIMARY KEY (pair_id, email_address)
+            );
+            CREATE TABLE IF NOT EXISTS mail_receipts (
+                receipt_id TEXT PRIMARY KEY,
+                msg_id TEXT NOT NULL,
+                federation_msg_id TEXT,
+                pair_id TEXT,
+                sender TEXT NOT NULL,
+                recipient TEXT NOT NULL,
+                durability_level TEXT NOT NULL,
+                content_digest TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pair_peers_email ON mail_pair_peers(email_address);
+            CREATE INDEX IF NOT EXISTS idx_receipts_msg ON mail_receipts(msg_id);
+            CREATE INDEX IF NOT EXISTS idx_receipts_pair ON mail_receipts(pair_id, created_at DESC);
+            """
+        )
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:

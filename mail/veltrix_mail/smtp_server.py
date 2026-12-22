@@ -116,6 +116,15 @@ class VeltrixSmtpHandler:
             if not row or row["status"] != "active":
                 return "550 5.1.1 User unknown"
 
+        pair_deny = self.engine.pair_smtp_rcpt_denial(
+            mail_from=envelope.mail_from or "",
+            rcpt=norm,
+            authenticated_account=auth_acc,
+        )
+        if pair_deny:
+            self.engine.audit(envelope.mail_from or self._peer_ip(session), "mail.pair.smtp_deny", norm, result="deny")
+            return pair_deny
+
         envelope.rcpt_tos.append(norm)
         envelope.rcpt_options.extend(rcpt_options)
         return "250 OK"

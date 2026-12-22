@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import smtplib
 import socket
 import ssl
@@ -42,6 +43,20 @@ from .outbound_relay import (
     SmtpPermanentError,
     SmtpTemporaryError,
     classify_smtp_failure,
+)
+from .pair import (
+    DURABILITY_D3,
+    HPKE_STUB_BODY,
+    HPKE_STUB_SUBJECT,
+    HPKE_SUITE,
+    PAIR_STATUS_ACTIVE,
+    PAIR_STATUS_REVOKED,
+    derive_pair_label,
+    envelope_content_digest,
+    normalize_pair_id,
+    normalize_pair_label,
+    pair_domain_for,
+    validate_hpke_envelope,
 )
 from .ratelimit import ConnectionLimiter
 from .security import (
@@ -125,6 +140,7 @@ class MailEngine:
         self._worker_thread: threading.Thread | None = None
         self._tls_watch_stop = threading.Event()
         self._tls_watch_thread: threading.Thread | None = None
+        self._pair_provisioning = False
         self._extra_ca_files: list[str] = [str(self.tls.ca_crt_path)]
         self.external_certs: ExternalCertificateStore | None = None
         if tls_cert_path or tls_key_path or self.production:
@@ -405,6 +421,8 @@ class MailEngine:
         drow = self.store.fetchone("SELECT * FROM mail_domains WHERE domain_name=? AND status='active'", (dom,))
         if not drow:
             raise NotFound("hosted mail domain not found", domain_name=dom)
+        if self.lookup_pair_by_domain(dom) is not None and not self._pair_provisioning:
+            raise Forbidden("pair subdomain accounts can only be created by pair provisioning")
         if routing_policy not in ROUTING_POLICIES:
             raise ValidationError("invalid routing_policy", routing_policy=routing_policy)
         if self.store.fetchone("SELECT account_id FROM mail_accounts WHERE email_address=?", (addr,)):
@@ -719,6 +737,8 @@ class MailEngine:
         federation_msg_id: str | None = None,
         hpke_envelope: dict[str, Any] | None = None,
         bcc_addrs: list[str] | None = None,
+        durability_level: str | None = None,
+        receipt_id: str | None = None,
     ) -> dict[str, Any]:
         acc = self.get_account(account_id)
         parsed = parse_rfc5322(raw_bytes)
@@ -769,8 +789,9 @@ class MailEngine:
                 "INSERT INTO messages(msg_id, tenant_id, account_id, thread_id, message_id_hdr, in_reply_to, "
                 "references_json, from_addr, to_addrs_json, cc_addrs_json, bcc_addrs_json, subject, preview, "
                 "text_body, html_body, raw_blob_id, attachments_json, size_bytes, security_level, transport_protocol, "
-                "auth_results_json, spam_score, quarantined, federation_msg_id, hpke_envelope_json, created_at, received_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "auth_results_json, spam_score, quarantined, federation_msg_id, hpke_envelope_json, created_at, received_at, "
+                "durability_level, receipt_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     msg_id,
                     acc["tenant_id"],
@@ -799,6 +820,8 @@ class MailEngine:
                     MailStore.dumps(hpke_envelope) if hpke_envelope else None,
                     now,
                     now,
+                    durability_level,
+                    receipt_id,
                 ),
             )
             conn.execute(
@@ -845,6 +868,15 @@ class MailEngine:
         if "flags_json" in out:
             out["flags"] = json.loads(out.pop("flags_json") or "[]")
         out["quarantined"] = bool(out.get("quarantined"))
+        receipt = None
+        if out.get("receipt_id"):
+            receipt = self.get_receipt(str(out["receipt_id"]))
+        elif out.get("msg_id"):
+            receipt = self.get_receipt_for_message(str(out["msg_id"]))
+        if receipt:
+            out["receipt"] = receipt
+            out["durability_level"] = receipt.get("durability_level") or out.get("durability_level")
+            out["receipt_id"] = receipt.get("receipt_id")
         return out
 
     def get_message(self, account_id: str, msg_id: str) -> dict[str, Any]:
@@ -997,6 +1029,9 @@ class MailEngine:
         flags: list[str] | None = None,
         security_level: str = SEC_STANDARD_TLS,
     ) -> dict[str, Any]:
+        acc = self.get_account(account_id)
+        if self.lookup_pair_by_domain(acc["domain_name"]) is not None and mailbox_name.upper() != "DRAFTS":
+            raise Forbidden("pair subdomain mailboxes reject IMAP APPEND outside Drafts; Letters must be HPKE-sealed via API")
         return self._store_parsed_message(
             account_id=account_id,
             mailbox_name=mailbox_name,
@@ -1061,10 +1096,24 @@ class MailEngine:
             if norm_from and norm_from != authenticated_account["email_address"]:
                 raise Forbidden("Sender address does not match authenticated account", code="553 5.7.1")
 
+        sender_for_pair = (
+            authenticated_account["email_address"] if authenticated_account is not None else (norm_from or "")
+        )
+        self.enforce_pair_transport_policy(
+            sender=sender_for_pair,
+            recipients=norm_rcpts,
+            channel="smtp",
+        )
+
         # Parse & validate MIME + attachment safety
         parsed = parse_rfc5322(raw_bytes)
         if authenticated_account is not None and parsed.from_addr != authenticated_account["email_address"]:
             raise Forbidden("Header From spoofing denied", code="553 5.7.1")
+        self.enforce_pair_transport_policy(
+            sender=parsed.from_addr,
+            recipients=norm_rcpts,
+            channel="smtp",
+        )
 
         delivered_ids: list[str] = []
         queued_jobs: list[str] = []
@@ -1437,6 +1486,9 @@ class MailEngine:
             raise ValidationError("invalid routing policy", policy=policy)
 
         norm_rcpt = normalize_email(recipient) if "@" in recipient else recipient.strip()
+        pair_route = self._resolve_pair_route(norm_rcpt, sender_acc)
+        if pair_route is not None:
+            return pair_route
         peer_identity_id: str | None = None
         peer_domain_id: str | None = None
         peer_hpke_pk: str | None = None
@@ -1618,6 +1670,19 @@ class MailEngine:
         norm_ccs = [normalize_email(a) for a in (cc_addrs or [])]
         if not norm_tos:
             raise ValidationError("at least one recipient required")
+
+        pair_result = self._maybe_send_pair_letter(
+            sender=sender,
+            to_addrs=norm_tos,
+            cc_addrs=norm_ccs,
+            subject=subject,
+            text_body=text_body,
+            html_body=html_body,
+            attachments=attachments,
+            hpke_envelope=hpke_envelope,
+        )
+        if pair_result is not None:
+            return pair_result
 
         # Single-recipient federation HPKE route check when applicable
         if len(norm_tos) == 1 and not norm_ccs:
@@ -1876,6 +1941,8 @@ class MailEngine:
         acc = self.get_account(recipient)
         if self._is_identity_revoked(acc.get("identity_id")):
             raise Forbidden("recipient identity revoked")
+        if self.lookup_pair_by_domain(acc["domain_name"]) is not None:
+            raise Forbidden("pair subdomain Letters cannot be ingested from federation relay")
         sender_norm = sender_addr_or_id if "@" in sender_addr_or_id else f"{sender_addr_or_id}@federation.veltrix.test"
         stub_raw, _, _ = build_rfc5322(
             from_addr=sender_norm,
@@ -1899,3 +1966,601 @@ class MailEngine:
             federation_msg_id=federation_msg_id,
             hpke_envelope=hpke_envelope,
         )
+
+    # ----- AURUM IV Letter pair subdomains -----
+    def lookup_pair_by_domain(self, domain_name: str) -> dict[str, Any] | None:
+        try:
+            dom = normalize_domain(domain_name)
+        except Exception:
+            return None
+        row = self.store.fetchone("SELECT * FROM mail_pairs WHERE pair_domain=?", (dom,))
+        return dict(row) if row else None
+
+    def lookup_pair_by_id(self, pair_id: str) -> dict[str, Any] | None:
+        row = self.store.fetchone("SELECT * FROM mail_pairs WHERE pair_id=?", (pair_id,))
+        return dict(row) if row else None
+
+    def lookup_pair_for_email(self, email_address: str) -> dict[str, Any] | None:
+        try:
+            addr = normalize_email(email_address)
+        except Exception:
+            return None
+        _, dom = split_email(addr)
+        return self.lookup_pair_by_domain(dom)
+
+    def list_pair_peers(self, pair_id: str) -> list[dict[str, Any]]:
+        return self.store.fetchall(
+            "SELECT pair_id, email_address, local_part, hpke_pk, identity_id, account_id "
+            "FROM mail_pair_peers WHERE pair_id=? ORDER BY email_address ASC",
+            (pair_id,),
+        )
+
+    def get_pair(self, pair_id_or_domain: str) -> dict[str, Any]:
+        key = str(pair_id_or_domain or "").strip()
+        row = self.lookup_pair_by_id(key)
+        if row is None:
+            row = self.lookup_pair_by_domain(key)
+        if row is None:
+            raise NotFound("pair subdomain not found", pair=key)
+        row["peers"] = self.list_pair_peers(row["pair_id"])
+        row["authorized_addresses"] = [p["email_address"] for p in row["peers"]]
+        return row
+
+    def get_receipt(self, receipt_id: str) -> dict[str, Any] | None:
+        row = self.store.fetchone("SELECT * FROM mail_receipts WHERE receipt_id=?", (receipt_id,))
+        return dict(row) if row else None
+
+    def get_receipt_for_message(self, msg_id: str) -> dict[str, Any] | None:
+        row = self.store.fetchone(
+            "SELECT * FROM mail_receipts WHERE msg_id=? ORDER BY created_at DESC LIMIT 1",
+            (msg_id,),
+        )
+        return dict(row) if row else None
+
+    def list_receipts(self, *, pair_id: str | None = None, recipient: str | None = None) -> list[dict[str, Any]]:
+        if pair_id:
+            return self.store.fetchall(
+                "SELECT * FROM mail_receipts WHERE pair_id=? ORDER BY created_at DESC LIMIT 200",
+                (pair_id,),
+            )
+        if recipient:
+            return self.store.fetchall(
+                "SELECT * FROM mail_receipts WHERE recipient=? ORDER BY created_at DESC LIMIT 200",
+                (normalize_email(recipient),),
+            )
+        return self.store.fetchall("SELECT * FROM mail_receipts ORDER BY created_at DESC LIMIT 200")
+
+    def _pair_peer_addresses(self, pair: dict[str, Any]) -> set[str]:
+        return {p["email_address"] for p in self.list_pair_peers(pair["pair_id"])}
+
+    def _authorized_peer_for(self, pair: dict[str, Any], sender: str) -> str | None:
+        peers = self._pair_peer_addresses(pair)
+        if sender not in peers:
+            return None
+        others = [p for p in peers if p != sender]
+        return others[0] if len(others) == 1 else None
+
+    def enforce_pair_transport_policy(
+        self,
+        *,
+        sender: str,
+        recipients: list[str],
+        channel: str,
+        header_from: str | None = None,
+    ) -> None:
+        """Reject pair-subdomain traffic that is not strictly peer-to-peer.
+
+        SMTP never stores pair Letters: even an authorized peer is rejected so
+        plaintext cannot land in SQLite. REST/JMAP Letters are enforced separately.
+        """
+        sender_norm = ""
+        if sender:
+            try:
+                sender_norm = normalize_email(sender)
+            except Exception:
+                sender_norm = ""
+        if header_from:
+            try:
+                hdr = normalize_email(header_from)
+            except Exception as exc:
+                raise Forbidden("invalid header From for pair delivery", code="550 5.7.1") from exc
+        else:
+            hdr = sender_norm
+
+        sender_pair = self.lookup_pair_for_email(sender_norm) if sender_norm else None
+        if sender_pair is not None:
+            if sender_pair["status"] != PAIR_STATUS_ACTIVE:
+                self.audit(sender_norm or "unknown", "mail.pair.send_deny", sender_pair["pair_domain"], result="deny")
+                raise Forbidden("pair subdomain is unbound; outbound delivery blocked", code="550 5.7.1")
+            allowed = self._authorized_peer_for(sender_pair, sender_norm)
+            for rcpt in recipients:
+                rcpt_n = normalize_email(rcpt)
+                if allowed is None or rcpt_n != allowed:
+                    self.audit(sender_norm, "mail.pair.outbound_deny", rcpt_n, result="deny")
+                    raise Forbidden(
+                        "pair address may only send to its authorized peer",
+                        code="550 5.7.1",
+                    )
+            if channel == "smtp":
+                raise Forbidden(
+                    "pair Letters require an endpoint-sealed HPKE envelope via JMAP/REST",
+                    code="550 5.7.1",
+                )
+
+        for rcpt in recipients:
+            rcpt_n = normalize_email(rcpt)
+            pair = self.lookup_pair_for_email(rcpt_n)
+            if pair is None:
+                try:
+                    _, rdom = split_email(rcpt_n)
+                except Exception:
+                    continue
+                revoked = self.store.fetchone(
+                    "SELECT * FROM mail_pairs WHERE pair_domain=? AND status=?",
+                    (rdom, PAIR_STATUS_REVOKED),
+                )
+                if revoked:
+                    raise Forbidden("pair subdomain is unbound; inbound delivery blocked", code="550 5.7.1")
+                continue
+            if pair["status"] != PAIR_STATUS_ACTIVE:
+                self.audit(sender_norm or "unknown", "mail.pair.inbound_deny", rcpt_n, result="deny")
+                raise Forbidden("pair subdomain is unbound; inbound delivery blocked", code="550 5.7.1")
+            peers = self._pair_peer_addresses(pair)
+            if rcpt_n not in peers:
+                raise Forbidden("recipient is not an authorized pair peer", code="550 5.7.1")
+            if sender_norm not in peers or hdr not in peers or sender_norm == rcpt_n or hdr != sender_norm:
+                self.audit(sender_norm or "unknown", "mail.pair.inbound_deny", rcpt_n, result="deny")
+                raise Forbidden(
+                    "pair subdomain accepts mail only from the authorized peer",
+                    code="550 5.7.1",
+                )
+            if channel == "smtp":
+                raise Forbidden(
+                    "pair Letters require an endpoint-sealed HPKE envelope via JMAP/REST",
+                    code="550 5.7.1",
+                )
+
+    def pair_smtp_rcpt_denial(
+        self,
+        *,
+        mail_from: str,
+        rcpt: str,
+        authenticated_account: dict[str, Any] | None,
+    ) -> str | None:
+        sender = ""
+        if authenticated_account is not None:
+            sender = authenticated_account["email_address"]
+        elif mail_from:
+            sender = mail_from
+        try:
+            self.enforce_pair_transport_policy(sender=sender, recipients=[rcpt], channel="smtp")
+        except Forbidden as exc:
+            return f"{exc.detail.get('code') or '550 5.7.1'} {exc.message}"
+        except (ValidationError, SecurityError) as exc:
+            return f"550 5.7.1 {exc.message}"
+        return None
+
+    def _resolve_pair_route(
+        self,
+        recipient: str,
+        sender_acc: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if "@" not in recipient:
+            return None
+        pair = self.lookup_pair_for_email(recipient)
+        sender_pair = self.lookup_pair_by_domain(sender_acc["domain_name"]) if sender_acc else None
+        if pair is None and sender_pair is None:
+            try:
+                _, rdom = split_email(recipient)
+            except Exception:
+                return None
+            if not self.store.fetchone("SELECT 1 FROM mail_pairs WHERE pair_domain=?", (rdom,)):
+                if sender_acc is None or not self.store.fetchone(
+                    "SELECT 1 FROM mail_pairs WHERE pair_domain=?", (sender_acc["domain_name"],)
+                ):
+                    return None
+        if sender_acc is None:
+            return {
+                "recipient": recipient,
+                "channel": "unavailable",
+                "security_level": SEC_FEDERATION_HPKE_E2EE,
+                "available": False,
+                "errno": "E_PERM",
+                "reason": "pair Letter routing requires an authenticated pair sender",
+            }
+        try:
+            self.enforce_pair_transport_policy(
+                sender=sender_acc["email_address"],
+                recipients=[recipient],
+                channel="api",
+            )
+        except Forbidden as exc:
+            return {
+                "recipient": recipient,
+                "channel": "unavailable",
+                "security_level": SEC_FEDERATION_HPKE_E2EE,
+                "available": False,
+                "errno": "E_PERM",
+                "reason": exc.message,
+            }
+        peer_row = self.store.fetchone(
+            "SELECT hpke_pk, identity_id, email_address FROM mail_pair_peers WHERE email_address=?",
+            (normalize_email(recipient),),
+        )
+        active_pair = pair or sender_pair or self.lookup_pair_for_email(sender_acc["email_address"])
+        return {
+            "recipient": normalize_email(recipient),
+            "channel": "pair_letter_hpke",
+            "security_level": SEC_FEDERATION_HPKE_E2EE,
+            "available": True,
+            "pair_id": active_pair["pair_id"] if active_pair else None,
+            "pair_domain": active_pair["pair_domain"] if active_pair else None,
+            "peer_hpke_pk": peer_row["hpke_pk"] if peer_row else None,
+            "peer_identity_id": peer_row.get("identity_id") if peer_row else None,
+            "hpke_suite": HPKE_SUITE,
+        }
+
+    def _maybe_send_pair_letter(
+        self,
+        *,
+        sender: dict[str, Any],
+        to_addrs: list[str],
+        cc_addrs: list[str],
+        subject: str,
+        text_body: str,
+        html_body: str | None,
+        attachments: list[dict[str, Any]] | None,
+        hpke_envelope: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        sender_pair = self.lookup_pair_by_domain(sender["domain_name"])
+        involved = sender_pair is not None
+        if not involved:
+            for addr in [sender["email_address"], *to_addrs, *cc_addrs]:
+                if "@" not in addr:
+                    continue
+                _, dom = split_email(addr)
+                if self.store.fetchone("SELECT 1 FROM mail_pairs WHERE pair_domain=?", (dom,)):
+                    involved = True
+                    break
+        if not involved:
+            return None
+
+        all_rcpts = list(to_addrs) + list(cc_addrs)
+        self.enforce_pair_transport_policy(
+            sender=sender["email_address"],
+            recipients=all_rcpts,
+            channel="api",
+        )
+        if cc_addrs or len(to_addrs) != 1:
+            raise Forbidden("pair Letters support exactly one authorized peer recipient")
+        if sender_pair is None or sender_pair["status"] != PAIR_STATUS_ACTIVE:
+            raise Forbidden("pair subdomain is unbound; outbound delivery blocked")
+        envelope = validate_hpke_envelope(hpke_envelope)
+        # Plaintext fields are discarded: the server never stores Letter content.
+        _ = (subject, text_body, html_body, attachments)
+        return self._deliver_pair_letter(sender=sender, recipient=to_addrs[0], pair=sender_pair, hpke_envelope=envelope)
+
+    def _sign_domain_or_parent(self, domain: str, raw_bytes: bytes) -> tuple[bytes, dict[str, str]]:
+        signed, meta = self.auth.sign_message(domain, raw_bytes)
+        if meta.get("signed") == "true":
+            return signed, meta
+        pair = self.lookup_pair_by_domain(domain)
+        if pair:
+            return self.auth.sign_message(pair["parent_domain"], raw_bytes)
+        return signed, meta
+
+    def _deliver_pair_letter(
+        self,
+        *,
+        sender: dict[str, Any],
+        recipient: str,
+        pair: dict[str, Any],
+        hpke_envelope: dict[str, Any],
+    ) -> dict[str, Any]:
+        rcpt_acc = self.store.fetchone(
+            "SELECT account_id, status FROM mail_accounts WHERE email_address=?",
+            (recipient,),
+        )
+        if not rcpt_acc or rcpt_acc["status"] != "active":
+            raise NotFound("pair peer mailbox unavailable", recipient=recipient)
+
+        letter_id = new_id("plet-")
+        stub_raw, _, _ = build_rfc5322(
+            from_addr=sender["email_address"],
+            to_addrs=[recipient],
+            subject=HPKE_STUB_SUBJECT,
+            text_body=HPKE_STUB_BODY,
+            extra_headers={
+                "X-Veltrix-Security": SEC_FEDERATION_HPKE_E2EE,
+                "X-Veltrix-Pair-ID": pair["pair_id"],
+                "X-Veltrix-Letter-ID": letter_id,
+                "X-Veltrix-HPKE-Suite": HPKE_SUITE,
+            },
+        )
+        signed_raw, dkim_meta = self._sign_domain_or_parent(sender["domain_name"], stub_raw)
+        digest = envelope_content_digest(hpke_envelope)
+
+        sent_msg = self._store_parsed_message(
+            account_id=sender["account_id"],
+            mailbox_name="Sent",
+            raw_bytes=signed_raw,
+            security_level=SEC_FEDERATION_HPKE_E2EE,
+            transport_protocol="pair_letter_hpke",
+            flags=["\\Seen", "$VeltrixHPKE"],
+            auth_results={"dkim_signed": dkim_meta, "pair_id": pair["pair_id"]},
+            federation_msg_id=letter_id,
+            hpke_envelope=hpke_envelope,
+        )
+        rec_msg = self._store_parsed_message(
+            account_id=rcpt_acc["account_id"],
+            mailbox_name="INBOX",
+            raw_bytes=signed_raw,
+            security_level=SEC_FEDERATION_HPKE_E2EE,
+            transport_protocol="pair_letter_hpke",
+            flags=["$VeltrixHPKE"],
+            auth_results={"dkim": self.auth.verify_dkim(signed_raw), "pair_id": pair["pair_id"]},
+            federation_msg_id=letter_id,
+            hpke_envelope=hpke_envelope,
+        )
+        receipt = self._record_d3_receipt(
+            msg_id=rec_msg["msg_id"],
+            federation_msg_id=letter_id,
+            pair_id=pair["pair_id"],
+            sender=sender["email_address"],
+            recipient=recipient,
+            content_digest=digest,
+        )
+        self.store.execute(
+            "UPDATE messages SET durability_level=?, receipt_id=? WHERE msg_id IN (?,?)",
+            (DURABILITY_D3, receipt["receipt_id"], sent_msg["msg_id"], rec_msg["msg_id"]),
+        )
+        sent_msg = self.get_message(sender["account_id"], sent_msg["msg_id"])
+        rec_msg = self.get_message(rcpt_acc["account_id"], rec_msg["msg_id"])
+
+        self.audit(
+            sender["email_address"],
+            "mail.pair.letter.deliver",
+            recipient,
+            tenant_id=sender["tenant_id"],
+            detail={
+                "pair_id": pair["pair_id"],
+                "letter_id": letter_id,
+                "receipt_id": receipt["receipt_id"],
+                "durability_level": DURABILITY_D3,
+                "security_level": SEC_FEDERATION_HPKE_E2EE,
+            },
+        )
+        return {
+            "ok": True,
+            "channel": "pair_letter_hpke",
+            "security_level": SEC_FEDERATION_HPKE_E2EE,
+            "pair_id": pair["pair_id"],
+            "letter_id": letter_id,
+            "sent_message": sent_msg,
+            "local_delivered": [rec_msg["msg_id"]],
+            "receipt": receipt,
+            "durability_level": DURABILITY_D3,
+        }
+
+    def _record_d3_receipt(
+        self,
+        *,
+        msg_id: str,
+        federation_msg_id: str,
+        pair_id: str,
+        sender: str,
+        recipient: str,
+        content_digest: str,
+    ) -> dict[str, Any]:
+        receipt_id = new_id("rcpt-")
+        now = utc_now()
+        self.store.execute(
+            "INSERT INTO mail_receipts(receipt_id, msg_id, federation_msg_id, pair_id, sender, recipient, "
+            "durability_level, content_digest, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                receipt_id,
+                msg_id,
+                federation_msg_id,
+                pair_id,
+                sender,
+                recipient,
+                DURABILITY_D3,
+                content_digest,
+                "persisted",
+                now,
+            ),
+        )
+        row = self.get_receipt(receipt_id)
+        assert row is not None
+        return row
+
+    def provision_pair(
+        self,
+        *,
+        pair_id: str,
+        peers: list[dict[str, Any]],
+        pair_label: str | None = None,
+        parent_domain: str = "cartaiv.com",
+        actor: str = "system",
+    ) -> dict[str, Any]:
+        pid = normalize_pair_id(pair_id)
+        parent = normalize_domain(parent_domain)
+        if not self.store.fetchone("SELECT domain_name FROM mail_domains WHERE domain_name=? AND status='active'", (parent,)):
+            raise NotFound("parent mail domain not found", parent_domain=parent)
+        if not isinstance(peers, list) or len(peers) != 2:
+            raise ValidationError("pair provisioning requires exactly two peers")
+
+        label = normalize_pair_label(pair_label) if pair_label else derive_pair_label(pid)
+        pair_dom = pair_domain_for(label, parent)
+
+        existing = self.lookup_pair_by_id(pid)
+        if existing:
+            if existing["status"] != PAIR_STATUS_ACTIVE:
+                raise Conflict("pair_id was revoked and cannot be reused", pair_id=pid)
+            if existing["pair_domain"] != pair_dom and pair_label:
+                raise Conflict(
+                    "pair_id already bound to a different subdomain",
+                    pair_id=pid,
+                    pair_domain=existing["pair_domain"],
+                )
+            current_peers = {p["email_address"] for p in self.list_pair_peers(pid)}
+            requested = set()
+            for peer in peers:
+                local = str(peer.get("local_part") or peer.get("user") or "").strip().lower()
+                if not local and peer.get("email_address"):
+                    local = split_email(str(peer["email_address"]))[0].lower()
+                requested.add(f"{local}@{existing['pair_domain']}")
+            if requested != current_peers:
+                raise Conflict("pair_id already provisioned with different peers", pair_id=pid)
+            return {"ok": True, "idempotent": True, "pair": self.get_pair(pid)}
+
+        label_taken = self.lookup_pair_by_domain(pair_dom)
+        if label_taken:
+            raise Conflict("pair subdomain already exists", pair_domain=pair_dom)
+        if self.store.fetchone("SELECT domain_name FROM mail_domains WHERE domain_name=?", (pair_dom,)):
+            raise Conflict("mail domain already exists", domain_name=pair_dom)
+
+        normalized_peers: list[dict[str, Any]] = []
+        seen_locals: set[str] = set()
+        for peer in peers:
+            local = str(peer.get("local_part") or peer.get("user") or "").strip().lower()
+            if not local and peer.get("email_address"):
+                local = split_email(str(peer["email_address"]))[0].lower()
+            if not local or not re.fullmatch(r"[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?", local):
+                raise ValidationError("invalid pair peer local_part", local_part=local)
+            if local in seen_locals:
+                raise ValidationError("pair peers must be distinct")
+            seen_locals.add(local)
+            hpke_pk = str(peer.get("hpke_pk") or peer.get("hpke_public_key") or "").strip()
+            if not hpke_pk:
+                raise ValidationError("each pair peer requires an HPKE public key")
+            password = str(peer.get("password") or "")
+            if len(password) < 4:
+                raise ValidationError("each pair peer requires a password of at least 4 characters")
+            normalized_peers.append(
+                {
+                    "local_part": local,
+                    "email_address": f"{local}@{pair_dom}",
+                    "password": password,
+                    "hpke_pk": hpke_pk,
+                    "identity_id": peer.get("identity_id"),
+                    "display_name": str(peer.get("display_name") or local),
+                }
+            )
+
+        parent_row = self.get_domain(parent)
+        mx_hosts = parent_row.get("mx_hosts") or []
+        mx_host = None
+        mx_port = 2525
+        mx_tls = "starttls"
+        if mx_hosts:
+            mx_host = mx_hosts[0].get("host")
+            mx_port = int(mx_hosts[0].get("port") or 2525)
+            mx_tls = str(mx_hosts[0].get("tls_mode") or "starttls")
+
+        self.create_domain(
+            domain_name=pair_dom,
+            display_name=f"AURUM IV Letter pair {label}",
+            parent_domain=parent,
+            mx_host=mx_host,
+            mx_port=mx_port,
+            mx_tls_mode=mx_tls,
+            dkim_selector="pair1",
+            dkim_algorithm="ed25519-sha256",
+            actor=actor,
+        )
+
+        now = utc_now()
+        tenant_id = parent_row["tenant_id"]
+        self.store.execute(
+            "INSERT INTO mail_pairs(pair_id, pair_label, pair_domain, parent_domain, tenant_id, status, created_at) "
+            "VALUES (?,?,?,?,?,'active',?)",
+            (pid, label, pair_dom, parent, tenant_id, now),
+        )
+
+        created_accounts: list[dict[str, Any]] = []
+        self._pair_provisioning = True
+        try:
+            for peer in normalized_peers:
+                acc = self.create_account(
+                    email_address=peer["email_address"],
+                    password=peer["password"],
+                    display_name=peer["display_name"],
+                    identity_id=peer.get("identity_id"),
+                    vault_hpke_pk=peer["hpke_pk"],
+                    routing_policy="federation_required",
+                    actor=actor,
+                )
+                created_accounts.append(acc)
+        finally:
+            self._pair_provisioning = False
+
+        with self.store.tx() as conn:
+            for peer, acc in zip(normalized_peers, created_accounts, strict=True):
+                conn.execute(
+                    "INSERT INTO mail_pair_peers(pair_id, email_address, local_part, hpke_pk, identity_id, account_id) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (
+                        pid,
+                        peer["email_address"],
+                        peer["local_part"],
+                        peer["hpke_pk"],
+                        peer.get("identity_id"),
+                        acc["account_id"],
+                    ),
+                )
+
+        self.audit(
+            actor,
+            "mail.pair.provision",
+            pair_dom,
+            tenant_id=tenant_id,
+            detail={"pair_id": pid, "peers": [p["email_address"] for p in normalized_peers]},
+        )
+        return {"ok": True, "idempotent": False, "pair": self.get_pair(pid)}
+
+    def unbind_pair(
+        self,
+        pair_id_or_domain: str,
+        *,
+        purge: bool = False,
+        actor: str = "system",
+    ) -> dict[str, Any]:
+        pair = self.get_pair(pair_id_or_domain)
+        if pair["status"] == PAIR_STATUS_REVOKED:
+            return {"ok": True, "idempotent": True, "pair": pair, "purged": False}
+
+        now = utc_now()
+        self.store.execute(
+            "UPDATE mail_pairs SET status=?, revoked_at=?, purge_on_revoke=? WHERE pair_id=?",
+            (PAIR_STATUS_REVOKED, now, 1 if purge else 0, pair["pair_id"]),
+        )
+        self.store.execute(
+            "UPDATE mail_domains SET status='disabled' WHERE domain_name=?",
+            (pair["pair_domain"],),
+        )
+        purged = False
+        if purge:
+            peers = self.list_pair_peers(pair["pair_id"])
+            for peer in peers:
+                acc_id = peer["account_id"]
+                with self.store.tx() as conn:
+                    conn.execute(
+                        "DELETE FROM mailbox_messages WHERE msg_id IN (SELECT msg_id FROM messages WHERE account_id=?)",
+                        (acc_id,),
+                    )
+                    conn.execute("DELETE FROM messages_fts WHERE account_id=?", (acc_id,))
+                    conn.execute("DELETE FROM messages WHERE account_id=?", (acc_id,))
+                    conn.execute("DELETE FROM blobs WHERE account_id=?", (acc_id,))
+                    conn.execute("UPDATE mail_accounts SET used_bytes=0 WHERE account_id=?", (acc_id,))
+            self.store.execute("DELETE FROM mail_receipts WHERE pair_id=?", (pair["pair_id"],))
+            purged = True
+
+        self.audit(
+            actor,
+            "mail.pair.unbind",
+            pair["pair_domain"],
+            tenant_id=pair["tenant_id"],
+            detail={"pair_id": pair["pair_id"], "purge": bool(purge), "purged": purged},
+        )
+        return {"ok": True, "idempotent": False, "pair": self.get_pair(pair["pair_id"]), "purged": purged}

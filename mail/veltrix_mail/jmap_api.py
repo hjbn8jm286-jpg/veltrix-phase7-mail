@@ -386,4 +386,6 @@ class JmapDispatcher:
             "veltrixTransport": m["transport_protocol"],
             "veltrixAuthResults": m.get("auth_results") or {},
             "veltrixHpkeEnvelope": m.get("hpke_envelope"),
+            "veltrixDurabilityLevel": m.get("durability_level"),
+            "veltrixReceipt": m.get("receipt"),
         }
