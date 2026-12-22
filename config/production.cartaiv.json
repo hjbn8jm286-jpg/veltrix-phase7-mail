@@ -1,0 +1,64 @@
+{
+  "project": {
+    "name": "cartaiv-mail",
+    "phase": 7,
+    "version": "0.1.0",
+    "env": "production",
+    "motto": "Sovereign by Design. Connected by Choice."
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "bind_public": false
+  },
+  "logging": {
+    "level": "INFO",
+    "json": true
+  },
+  "health": {
+    "include_uptime": true,
+    "include_config_digest": true
+  },
+  "security": {
+    "require_auth": true,
+    "allow_remote_commands": false,
+    "rate_limit_per_min": 60,
+    "tokens": {}
+  },
+  "genesis": {
+    "data_dir": "/var/lib/cartaiv",
+    "db_filename": "genesis.sqlite3",
+    "mail_db_filename": "mail.sqlite3",
+    "mail_secure_dir": "mail-secure"
+  },
+  "pulse": {
+    "connect_broker": false,
+    "broker_url": "nats://127.0.0.1:4222"
+  },
+  "mail": {
+    "production": true,
+    "dns_mode": "public",
+    "hostname": "mail.cartaiv.com",
+    "enable_servers": true,
+    "bind_host": "0.0.0.0",
+    "smtp_inbound_port": 25,
+    "smtp_submission_port": 587,
+    "imap_port": 993,
+    "imap_implicit_tls": true,
+    "imap_require_tls_for_auth": true,
+    "smtp_auth_require_tls": true,
+    "tls_cert": "/etc/cartaiv/tls/fullchain.pem",
+    "tls_key": "/etc/cartaiv/tls/privkey.pem",
+    "ip_rate_limit_per_min": 40,
+    "user_rate_limit_per_min": 30,
+    "max_connections_per_ip": 20,
+    "max_accepts_per_min_per_ip": 60,
+    "relay": {
+      "host": "",
+      "port": 587,
+      "tls_mode": "starttls",
+      "username": "",
+      "password_file": "/etc/cartaiv/secrets/relay.password"
+    }
+  }
+}
